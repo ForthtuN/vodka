@@ -3316,14 +3316,40 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    if let Some(made) = host.card_mapped_buffer(Pool::Bind, size) {
+    let experiment = crate::cardmem::perf_5496_enabled();
+    let on_card = if experiment {
+        if host.card_mapped_supported() {
+            match scratch_budget::reserve(size) {
+                Some(guard) => host.card_mapped_buffer(Pool::Bind, size).inspect(|_| guard.commit()),
+                None => {
+                    scratch_budget::note(2, 1, size);
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        host.card_mapped_buffer(Pool::Bind, size)
+    };
+    if let Some(made) = on_card {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
+        if experiment {
+            scratch_budget::note(0, 1, size);
+        }
         return Some(made);
     }
-    host.upload_buffer(Pool::Bind, size)
+    host.upload_buffer(Pool::Bind, size).inspect(|_| {
+        if experiment {
+            scratch_budget::note(1, 1, size);
+        }
+    })
 }
+
+#[path = "host/scratch_budget.rs"]
+mod scratch_budget;
 
 /// The two sizes handed out by HostList::scratch_at share one byte limit.
 /// Keep the most recently returned chunk of each size at the end of its stack.
@@ -3357,11 +3383,15 @@ impl<T> Spare<T> {
     /// Admit chunks in return order. Leave the rest in the caller's vector
     /// so their resources can be freed after unlocking the pool.
     fn give(&mut self, chunks: &mut Vec<(T, u64)>) {
-        let kept = chunks.extract_if(.., |&mut (_, size)| {
-            if !matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK) || size > SPARE_MOST - self.bytes {
+        self.give_filtered(chunks, |_| false);
+    }
+
+    fn give_filtered(&mut self, chunks: &mut Vec<(T, u64)>, mut reject: impl FnMut(&T) -> bool) {
+        let kept = chunks.extract_if(.., |(chunk, size)| {
+            if reject(chunk) || !matches!(*size, SCRATCH_FIRST | SCRATCH_CHUNK) || *size > SPARE_MOST - self.bytes {
                 return false;
             }
-            self.bytes += size;
+            self.bytes += *size;
             true
         });
         for (chunk, size) in kept {
@@ -3411,7 +3441,12 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 /// without the pool.
 fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     if !chunks.is_empty() {
-        give_chunks_to(chunks, &SPARE, &ALIVE);
+        if crate::cardmem::perf_5496_enabled() {
+            scratch_budget::give(chunks, &SPARE, &ALIVE, |chunk| chunk.card, crate::cardmem::over_target,
+                crate::perf_flags::heap_scratch_empty_card_fastpath());
+        } else {
+            give_chunks_to(chunks, &SPARE, &ALIVE);
+        }
     }
 }
 
@@ -15161,6 +15196,9 @@ impl Meter {
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
         crate::hostmem::second();
         crate::placedrt::second();
+        if crate::cardmem::perf_5496_enabled() {
+            scratch_budget::report();
+        }
         crate::heaps::second();
         crate::heapfeed::line(frames);
         crate::shadow::object_direct_line(frames);

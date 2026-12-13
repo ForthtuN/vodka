@@ -49,6 +49,8 @@ use std::time::{Duration, Instant};
 use crate::hostmem::Pool;
 
 pub(crate) mod placeline;
+mod heap_budget;
+pub(crate) use heap_budget::{perf_5496_enabled, PlacedGuard, reserve_under_target, reserve_under_target_known, over_target};
 
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
@@ -96,6 +98,11 @@ pub(crate) fn class(pool: Pool) -> Class {
 
 /// The budget the launch asked for, in bytes; 0: the system's.
 static ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// Configured card budget without querying the driver or taking LOOK.
+pub(crate) fn configured_budget() -> u64 {
+    ASKED.load(Relaxed)
+}
 
 /// The launch names a budget of the card's memory (`larp run
 /// --card-budget`), in bytes: it takes the place of the system's where it
@@ -174,6 +181,11 @@ fn refresh_look(l: &mut Look) {
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return;
     }
+    // Reconcile committed bytes before the query; keep in-flight scratch
+    // reservations. Preserve Vodka's own target and pressure policy.
+    if perf_5496_enabled() {
+        heap_budget::refresh();
+    }
     l.figures = fresh_figures();
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
@@ -198,6 +210,11 @@ pub(crate) fn fresh_figures() -> Option<Figures> {
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().0
+}
+
+/// Reporting must not trigger a new DXGI sample.
+pub(crate) fn last_figures() -> Option<Figures> {
+    LOOK.try_lock().ok()?.figures
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -516,6 +533,9 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
     let Some(f) = look.figures else { return true };
+    if perf_5496_enabled() {
+        return heap_budget::admit_copy(f, bytes, placement_cap(f.budget, upscaler_on()));
+    }
     if bytes > placement_room_since(f, look.placed, upscaler_on()) {
         return false;
     }
@@ -554,7 +574,8 @@ fn upscaler_on() -> bool {
 fn placement_room() -> u64 {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
-    look.figures.map_or(0, |f| placement_room_since(f, look.placed, upscaler_on()))
+    let placed = if perf_5496_enabled() { heap_budget::total() } else { look.placed };
+    look.figures.map_or(0, |f| placement_room_since(f, placed, upscaler_on()))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
