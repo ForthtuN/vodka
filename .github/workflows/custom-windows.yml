@@ -1,0 +1,101 @@
+name: Vodka Windows custom validation
+
+on:
+  push:
+    branches: [work/rohan-placed-rt]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vodka-custom-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: '1.98.1'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: GPU regression tests (Placed RT=${{ matrix.placed_rt }})
+    runs-on: windows-2025
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        placed_rt: ['0', '1']
+    env:
+      LARP_COMMITTED_RT_PLACED_TEST: ${{ matrix.placed_rt }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
+      - run: git diff --check ad61e45734ef790fe2de3f16e425eb566e48fc2d HEAD
+      - name: Placed RT unit tests
+        run: cargo test --locked -p larp-gpu --lib placedrt::tests
+      - name: GPU regression suite
+        run: cargo test --locked -p larp-gpu --lib -- --test-threads=1
+      - name: Runtime and diagnostics compatibility
+        if: matrix.placed_rt == '0'
+        run: |
+          cargo test --locked -p larp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check --locked -p larp --features diagnostics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  release:
+    name: Windows release executable
+    needs: test
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: '-C target-cpu=x86-64-v3'
+      CARGO_PROFILE_RELEASE_LTO: fat
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
+      - run: git diff --check ad61e45734ef790fe2de3f16e425eb566e48fc2d HEAD
+      - name: Build exact commit using Vodka release flags
+        run: |
+          $commit = (git rev-parse HEAD).Trim()
+          if ($commit -ne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          $env:VODKA_BUILD_ID = $commit.Substring(0,12) + '-' + [datetime]::UtcNow.ToString('yyyyMMddHHmmss')
+          "VODKA_BUILD_ID=$env:VODKA_BUILD_ID" >> $env:GITHUB_ENV
+          cargo build --locked --release -p larp --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Smoke test, embedded build ID and SHA-256
+        run: |
+          $exe = 'target/x86_64-pc-windows-msvc/release/vodka.exe'
+          & $exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe).Path)
+          $body = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+          $ids = @([regex]::Matches($body, 'VODKA-BUILD-ID:([0-9a-f]{12}-\d{14});') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+          if ($ids.Count -ne 1 -or $ids[0] -ne $env:VODKA_BUILD_ID) { throw 'Build ID mismatch' }
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          git rev-parse HEAD
+          Write-Host "Build ID: $env:VODKA_BUILD_ID"
+          Write-Host "SHA256: $hash"
+          New-Item -ItemType Directory -Path ci-artifact -Force | Out-Null
+          Copy-Item $exe ci-artifact/vodka.exe
+          "$hash  vodka.exe" | Set-Content ci-artifact/SHA256SUMS.txt -Encoding ascii
+          "commit=$env:GITHUB_SHA`nbuild_id=$env:VODKA_BUILD_ID" | Set-Content ci-artifact/BUILD.txt -Encoding ascii
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: vodka-rohan-placed-rt-windows-${{ github.sha }}
+          path: ci-artifact/
+          if-no-files-found: error
+          retention-days: 7
