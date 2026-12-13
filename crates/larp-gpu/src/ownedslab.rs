@@ -27,7 +27,35 @@
 //! and the heap being filled; a committed buffer each kept the bytes alive.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+mod growth;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Mode {
+    Off,
+    Legacy,
+    Updated,
+}
+
+fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
+    match value.map(|v| v.to_string_lossy().trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => Mode::Off,
+        Some("1" | "on" | "true" | "yes") => Mode::Updated,
+        _ => Mode::Legacy,
+    }
+}
+
+/// Unset/legacy preserves Vodka 0.7.0. 0 disables the #5400 shadow paths
+/// but keeps the pre-existing owned-copy slabs. 1 uses the updated PR.
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_mode(std::env::var_os("LARP_SHADOW_SLABS").as_deref());
+        tracing::info!(?mode, "shadow slabs (LARP_SHADOW_SLABS: 0/off, legacy, 1/updated)");
+        mode
+    })
+}
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
@@ -78,6 +106,96 @@ pub(crate) struct Placed {
 impl Drop for Placed {
     fn drop(&mut self) {
         self.book.counts.live.fetch_sub(self.bytes, Relaxed);
+    }
+}
+
+impl Placed {
+    /// Preserve the cap until the final host resource reference is gone.
+    /// The heap is separately retained by poolheap::hold. A Shadow can be
+    /// released while a descriptor or submission still keeps its buffer.
+    /// Legacy mode retains exactly its original lifetime/accounting.
+    pub(crate) fn keep_with(mut self, buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> Option<Self> {
+        if mode() != Mode::Updated {
+            return Some(self);
+        }
+        let charge = Placed { book: self.book.clone(), bytes: std::mem::take(&mut self.bytes) };
+        let tag = LifetimeTag::new(charge);
+        // SAFETY: a live resource, distinct private-data key, and a valid
+        // COM object retaining the charge for as long as the resource lives.
+        if let Err(e) = unsafe { buffer.SetPrivateDataInterface(&LIFETIME_KEY, &tag) } {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(error = %e, "shadow slab accounting tag refused; using committed buffer"));
+            return None;
+        }
+        Some(self)
+    }
+}
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
+use windows::core::{GUID, HRESULT, IUnknown, Interface};
+
+const LIFETIME_KEY: GUID = GUID::from_u128(0x2d98_1cb7_b66a_4b1f_8da2_4e03_5400_0001);
+
+/// Same minimal IUnknown lifetime pattern as hostmem::Tag. This tag owns
+/// accounting only (no COM reference back to the buffer or heap).
+#[repr(C)]
+struct LifetimeTag {
+    methods: &'static LifetimeMethods,
+    refs: AtomicU32,
+    _charge: Placed,
+}
+
+#[repr(C)]
+struct LifetimeMethods {
+    query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+static LIFETIME_METHODS: LifetimeMethods = LifetimeMethods {
+    query: LifetimeTag::query,
+    add_ref: LifetimeTag::add_ref,
+    release: LifetimeTag::release,
+};
+
+impl LifetimeTag {
+    fn new(charge: Placed) -> IUnknown {
+        let tag = Box::into_raw(Box::new(Self { methods: &LIFETIME_METHODS, refs: AtomicU32::new(1), _charge: charge }));
+        // SAFETY: first field is the IUnknown method table, one owned reference.
+        unsafe { IUnknown::from_raw(tag.cast()) }
+    }
+
+    unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+        use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, S_OK};
+        if out.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: COM's caller-provided interface id/output and a live tag.
+        unsafe {
+            if !iid.is_null() && *iid == IUnknown::IID {
+                Self::add_ref(this);
+                *out = this;
+                return S_OK;
+            }
+            *out = std::ptr::null_mut();
+        }
+        E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        // SAFETY: the caller holds a reference to a live tag.
+        unsafe { &*this.cast::<Self>() }.refs.fetch_add(1, Relaxed) + 1
+    }
+
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        // SAFETY: live tag with a reference being released.
+        let left = unsafe { &*this.cast::<Self>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+        if left == 0 {
+            // SAFETY: last reference, originally allocated with Box::into_raw.
+            drop(unsafe { Box::from_raw(this.cast::<Self>()) });
+        }
+        left
     }
 }
 
@@ -170,6 +288,9 @@ static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COU
 
 /// A fresh range for an owned copy, or None to commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    if mode() == Mode::Updated {
+        return growth::place(size, false);
+    }
     SLABS.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(false))
 }
 
@@ -177,11 +298,12 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
 /// itself before publishing it, including when it is a staging buffer
 /// whose lifetime can extend past the shadow's.
 pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Placed)> {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if size == 0 || size > LARGEST || !crate::perf_flags::env_bool(&ON, "LARP_SHADOW_SLABS", "pool small shadow buffers") {
+    if size == 0 || size > LARGEST || mode() == Mode::Off {
         return None;
     }
-    let (heap, offset, placed) = if shared {
+    let (heap, offset, placed) = if mode() == Mode::Updated {
+        growth::place(size, shared)?
+    } else if shared {
         SHARED.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(true))?
     } else {
         place(size)?
@@ -191,6 +313,7 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::
         return None;
     }
     crate::host::note_buffer(if shared { "shared" } else { "unordered access" }, &buffer, size);
+    let placed = placed.keep_with(&buffer)?;
     Some((buffer, placed))
 }
 
@@ -230,6 +353,9 @@ fn make(shared: bool) -> Option<ID3D12Heap> {
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    if mode() == Mode::Updated {
+        set_priority(&host.device, &heap, shared);
+    }
     crate::host::name(&heap, || if shared { "shared buffer copies".to_owned() } else { "GPU buffer copies".to_owned() });
     tracing::debug!(
         shared,
@@ -240,9 +366,55 @@ fn make(shared: bool) -> Option<ID3D12Heap> {
     Some(heap)
 }
 
+/// Match #5400's per-pool residency hints without changing Vodka's global
+/// residency implementation. These hints are advisory; a refusal leaves
+/// the runtime's default priority.
+fn set_priority(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, heap: &ID3D12Heap, shared: bool) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_LOW, ID3D12Device1, ID3D12Pageable,
+    };
+    use windows::core::Interface;
+    if matches!(std::env::var("LARP_RESIDENCY_PRIORITY").ok().as_deref().map(str::trim), Some("0" | "off" | "OFF")) {
+        return;
+    }
+    if let (Ok(device), Ok(pageable)) = (device.cast::<ID3D12Device1>(), heap.cast::<ID3D12Pageable>()) {
+        let objects = [Some(pageable)];
+        let priorities = [if shared { D3D12_RESIDENCY_PRIORITY_LOW } else { D3D12_RESIDENCY_PRIORITY(0x9000_0000u32 as i32) }];
+        // SAFETY: single live heap pageable and matching priority array.
+        if let Err(e) = unsafe { device.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) } {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(error = %e, "shadow slab residency hint refused; leaving default priority"));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadow_mode_keeps_existing_vodka_by_default() {
+        use std::ffi::OsStr;
+        assert_eq!(parse_mode(None), Mode::Legacy);
+        assert_eq!(parse_mode(Some(OsStr::new("legacy"))), Mode::Legacy);
+        assert_eq!(parse_mode(Some(OsStr::new("0"))), Mode::Off);
+        assert_eq!(parse_mode(Some(OsStr::new(" OFF "))), Mode::Off);
+        assert_eq!(parse_mode(Some(OsStr::new("1"))), Mode::Updated);
+    }
+
+    #[test]
+    fn accounting_tag_keeps_charge_until_final_com_reference() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> { counts: c, now: None };
+        let (_, _, charge) = slabs.place(ALIGN, || Some(1)).unwrap();
+        let tag = LifetimeTag::new(charge);
+        let another = tag.clone();
+        slabs.now = None;
+        drop(tag);
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (ALIGN, HEAP));
+        drop(another);
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, 0));
+    }
 
     fn counts() -> &'static Counts {
         Box::leak(Box::default())
