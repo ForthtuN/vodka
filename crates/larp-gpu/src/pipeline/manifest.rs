@@ -812,7 +812,7 @@ mod tests {
             if !key.starts_with("LARP_") { continue; }
             for value in ["0", "1", "64"] {
                 let mut changed = base.clone();
-                changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))]));
+                changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
                 assert_eq!(changed.identity(), identity, "{key}={value} invalidated warm manifest");
             }
         }
