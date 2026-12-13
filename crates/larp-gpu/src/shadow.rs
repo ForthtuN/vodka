@@ -2420,7 +2420,7 @@ impl Shadow {
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
                 .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
-            slab = Some(placed);
+            slab = Some(placed.keep_with(&buffer)?);
             Some(buffer)
         });
         let buffer = match pooled {
