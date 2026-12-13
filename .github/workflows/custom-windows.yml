@@ -2,7 +2,7 @@ name: Vodka Windows custom validation
 
 on:
   push:
-    branches: [work/rohan-placed-rt]
+    branches: [work/rohan-placed-rt, work/vodka-perf]
   workflow_dispatch:
 
 permissions:
@@ -18,15 +18,34 @@ env:
 
 jobs:
   test:
-    name: GPU regression tests (Placed RT=${{ matrix.placed_rt }})
+    name: GPU regression tests (${{ matrix.mode }})
     runs-on: windows-2022
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        placed_rt: ['0', '1']
+        include:
+          - mode: baseline
+            placed_rt: '1'
+            slabs: legacy
+            defer: '1'
+          - mode: off
+            placed_rt: '0'
+            slabs: '0'
+            defer: '0'
+          - mode: updated
+            placed_rt: '1'
+            slabs: '1'
+            defer: '1'
+          - mode: updated-defer-off
+            placed_rt: '1'
+            slabs: '1'
+            defer: '0'
     env:
       LARP_COMMITTED_RT_PLACED_TEST: ${{ matrix.placed_rt }}
+      LARP_ALIAS_SHARE: '0'
+      LARP_SHADOW_SLABS: ${{ matrix.slabs }}
+      LARP_DEFER_LISTS: ${{ matrix.defer }}
     defaults:
       run:
         shell: pwsh
@@ -37,12 +56,22 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
       - run: git diff --check ad61e45734ef790fe2de3f16e425eb566e48fc2d HEAD
+      - name: Pre-launch flag validation
+        run: |
+          $flags = & ./scripts/custom-performance.ps1
+          if ($flags.LARP_ALIAS_SHARE -ne '0' -or $flags.LARP_SHADOW_SLABS -ne 'legacy' -or $flags.LARP_DEFER_LISTS -ne '1') { throw 'Unsafe baseline flags' }
+          $temp = Join-Path $env:RUNNER_TEMP 'custom-performance-test.psd1'
+          $data = Get-Content ./scripts/custom-performance.psd1 -Raw
+          $data.Replace("LARP_ALIAS_SHARE = '0'", "LARP_ALIAS_SHARE = '1'") | Set-Content $temp
+          $rejected = $false
+          try { & ./scripts/custom-performance.ps1 -Config $temp | Out-Null } catch { $rejected = $_.Exception.Message -like '*#6272*' }
+          if (-not $rejected) { throw 'Unvalidated alias sharing was accepted' }
       - name: Placed RT unit tests
         run: cargo test --locked -p larp-gpu --lib placedrt::tests
       - name: GPU regression suite
         run: cargo test --locked -p larp-gpu --lib -- --test-threads=1
       - name: Runtime and diagnostics compatibility
-        if: matrix.placed_rt == '0'
+        if: matrix.mode == 'off'
         run: |
           cargo test --locked -p larp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -95,7 +124,7 @@ jobs:
           "commit=$env:GITHUB_SHA`nbuild_id=$env:VODKA_BUILD_ID" | Set-Content ci-artifact/BUILD.txt -Encoding ascii
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: vodka-rohan-placed-rt-windows-${{ github.sha }}
+          name: vodka-perf-windows-${{ github.sha }}
           path: ci-artifact/
           if-no-files-found: error
           retention-days: 7
