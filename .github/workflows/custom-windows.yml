@@ -2,7 +2,7 @@ name: Vodka Windows custom validation
 
 on:
   push:
-    branches: [work/rohan-placed-rt, work/vodka-pr6004]
+    branches: [work/vodka-heap-v341]
   workflow_dispatch:
 
 permissions:
@@ -18,25 +18,19 @@ env:
 
 jobs:
   test:
-    name: GPU regression tests (${{ matrix.mode }})
+    name: Heap V3.4.1 regression (${{ matrix.mode }})
     runs-on: windows-2022
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - mode: original
-            placed_rt: '0'
-            priority: '0'
-          - mode: rohan-baseline
-            placed_rt: '1'
-            priority: '0'
-          - mode: rohan-pr6004
-            placed_rt: '1'
-            priority: '1'
+          - mode: vodka-baseline
+            heap: '0'
+          - mode: heap-v341
+            heap: '1'
     env:
-      LARP_COMMITTED_RT_PLACED_TEST: ${{ matrix.placed_rt }}
-      LARP_OPT_RECORD_PRIORITY: ${{ matrix.priority }}
+      HEAP_TEST_MODE: ${{ matrix.heap }}
     defaults:
       run:
         shell: pwsh
@@ -47,6 +41,14 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
       - run: git diff --check ad61e45734ef790fe2de3f16e425eb566e48fc2d HEAD
+      - name: Exact production flags with independent master switch
+        run: |
+          $profile = Import-PowerShellDataFile ./scripts/heap-v341.psd1
+          $profile.LARP_HEAP_TUNING = $env:HEAP_TEST_MODE
+          foreach ($key in $profile.Keys) {
+            "$key=$($profile[$key])" >> $env:GITHUB_ENV
+          }
+          "LARP_HEAP_PROFILE_CI=$env:HEAP_TEST_MODE" >> $env:GITHUB_ENV
       - name: Placed RT unit tests
         run: cargo test --locked -p larp-gpu --lib placedrt::tests
       - name: Recording priority unit tests
@@ -54,7 +56,7 @@ jobs:
       - name: GPU regression suite
         run: cargo test --locked -p larp-gpu --lib -- --test-threads=1
       - name: Runtime and diagnostics compatibility
-        if: matrix.placed_rt == '0'
+        if: matrix.heap == '0'
         run: |
           cargo test --locked -p larp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -63,7 +65,8 @@ jobs:
 
   release:
     name: Windows release executable
-    # Build concurrently with tests; artifact is a candidate until all jobs pass.
+    # Build only after both full runtime configurations pass.
+    needs: test
     runs-on: windows-2022
     timeout-minutes: 60
     env:
@@ -107,7 +110,7 @@ jobs:
           "commit=$env:GITHUB_SHA`nbuild_id=$env:VODKA_BUILD_ID" | Set-Content ci-artifact/BUILD.txt -Encoding ascii
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: vodka-pr6004-windows-${{ github.sha }}
+          name: vodka-heap-v341-windows-${{ github.sha }}
           path: ci-artifact/
           if-no-files-found: error
           retention-days: 7

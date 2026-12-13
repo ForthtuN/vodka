@@ -364,6 +364,28 @@ mod tests {
     }
 
     #[test]
+    fn production_profile_activates_required_dependencies() {
+        if std::env::var("LARP_HEAP_PROFILE_CI").as_deref() != Ok("1") {
+            return;
+        }
+        assert!(heap_tuning() && heap_v27() && heap_v28() && heap_v28_precreate());
+        assert!(heap_v29() && heap_v29_fast_fit() && heap_fast_exists() && heap_arena_singleflight());
+        assert!(heap_v30_heapfeed() && heap_v30_predict() && heap_v30_adaptive() && heap_v30_standby());
+        assert!(heap_v32_join_growth() && heap_v33_texture_retention() && heap_v33_cross_growth() && heap_v33_batch_diag());
+        assert!(heap_v34_texture_cross_0_to_2() && heap_v34_texture_small_reserve());
+        assert!(!heap_v34_texture_cross_pool() && !heap_v34_texture_cross_2_to_0() && !heap_v34_texture_unified_pool());
+        assert_eq!(heap_v34_placement(), 0);
+        assert!(heap_v341_latency() && heap_v341_backing_forecast());
+        assert_eq!(heap_v341_precreate(), 64 << 20);
+        assert!(heap_v341_prediction_enabled() && heap_v341_worker() && heap_v341_reeval());
+        assert!(!heap_priority_growth() && !heap_split_pools());
+        assert!(crate::cardmem::perf_5496_enabled());
+        assert!(!heap_scratch_empty_card_fastpath());
+        assert_eq!(heap_scratch_pressure_hold_ms(), 0);
+        assert!(!crate::cardmem::share_pool(), "alias sharing must stay off");
+    }
+
+    #[test]
     fn prediction_respects_joined_growth_and_explicit_threshold() {
         let expected = if heap_v28_precreate() && heap_v32_join_growth() && !heap_priority_growth() {
             parse_heap_v341_precreate(std::env::var("LARP_HEAP_V341_PRECREATE").ok().as_deref())
