@@ -980,7 +980,13 @@ impl Feed {
     /// Flushes `pending_small` into `self.queued` as coalesced sequential
     /// upload-staging writes. Returns `Err(want)` if upload staging needs a new
     /// buffer; remaining blocks stay in `pending_small` to resume on retry.
-    fn flush_pending(&mut self, made: &mut Option<Made>) -> Result<(), Want> {
+    /// The growth gate is released immediately after the first successful cut
+    /// reserves staging capacity, not after the subsequent copies/coalescing.
+    fn flush_pending(
+        &mut self,
+        made: &mut Option<Made>,
+        growth: &mut Option<ArenaGrowth>,
+    ) -> Result<(), Want> {
         if self.pending_small.is_empty() {
             return Ok(());
         }
@@ -1032,6 +1038,10 @@ impl Feed {
                     return Err(want);
                 }
             };
+            // A successful cut has reserved its staging capacity. Do not keep
+            // serializing unrelated creators while the remaining blocks are
+            // copied; a later cut may still miss and be retried independently.
+            release_growth(growth);
             let data = piece.data;
             let group = &mut writes[block.first..block.first + block.count];
             if !block.has_overlap {
@@ -1134,7 +1144,7 @@ impl Feed {
         if coalesce_on() && byte_len <= SMALL_MAX {
             logical_cut.finish(false);
             if self.scratch.len() + byte_len > SCRATCH_CAP {
-                self.flush_pending(made)?;
+                self.flush_pending(made, growth)?;
             }
             release_growth(growth);
             let scratch_off = self.scratch.len();
@@ -1173,7 +1183,7 @@ impl Feed {
                 pad,
             )
         {
-            self.flush_pending(made)?;
+            self.flush_pending(made, growth)?;
         }
         let at = rel_from;
         let len = byte_len as u64;
@@ -1228,13 +1238,14 @@ impl Feed {
         to: usize,
         made: &mut Option<Made>,
         later: &mut Vec<(usize, *mut u8, usize)>,
+        growth: &mut Option<ArenaGrowth>,
     ) -> Result<bool, Want> {
         if self.direct == 0 {
             return Ok(false);
         }
         // Buffered small writes hold older bytes: queue them first (marked
         // pending, so `may` below holds the stripe if they overlap).
-        self.flush_pending(made)?;
+        self.flush_pending(made, growth)?;
         if !direct::may(from - start, to - start) {
             return Ok(false);
         }
@@ -2344,7 +2355,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                let direct = match feed.put_direct(start, a, b, &mut made, &mut in_place) {
+                let direct = match feed.put_direct(start, a, b, &mut made, &mut in_place, &mut growth) {
                     Ok(direct) => direct,
                     Err(want) => {
                         wanted = Some((want, a));
@@ -3529,7 +3540,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     let (mut guard, held) = loop {
         let mut guard = feed();
         let held = std::time::Instant::now();
-        let Err(want) = guard.flush_pending(&mut made) else {
+        let Err(want) = guard.flush_pending(&mut made, &mut growth) else {
             release_growth(&mut growth);
             break (guard, held);
         };
