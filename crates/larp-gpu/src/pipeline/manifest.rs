@@ -61,6 +61,51 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DATA_DIR",
     "LARP_COMMITTED_RT_PLACED_TEST",
     "LARP_OPT_RECORD_PRIORITY",
+    "LARP_ALIAS_SHARE",
+    "LARP_HEAP_TUNING",
+    "LARP_HEAP_V27",
+    "LARP_HEAP_V28",
+    "LARP_HEAP_V28_PRECREATE",
+    "LARP_HEAP_V29",
+    "LARP_HEAP_V29_FAST_FIT",
+    "LARP_HEAP_FAST_EXISTS",
+    "LARP_HEAP_ARENA_SINGLEFLIGHT",
+    "LARP_HEAP_V30_HEAPFEED",
+    "LARP_HEAP_V30_PREDICT",
+    "LARP_HEAP_V30_ADAPTIVE",
+    "LARP_HEAP_V30_STANDBY",
+    "LARP_HEAP_V32_JOIN_GROWTH",
+    "LARP_HEAP_V33_TEXTURE_RETENTION",
+    "LARP_HEAP_V33_CROSS_GROWTH",
+    "LARP_HEAP_V33_BATCH_DIAG",
+    "LARP_HEAP_V34_TEXTURE_CROSS_POOL",
+    "LARP_HEAP_V34_TEXTURE_CROSS_0_TO_2",
+    "LARP_HEAP_V34_TEXTURE_CROSS_2_TO_0",
+    "LARP_HEAP_V34_TEXTURE_SMALL_RESERVE",
+    "LARP_HEAP_V34_TEXTURE_UNIFIED_POOL",
+    "LARP_HEAP_V34_PLACEMENT",
+    "LARP_HEAP_V341_LATENCY",
+    "LARP_HEAP_V341_BACKING_FORECAST",
+    "LARP_HEAP_V341_PRECREATE",
+    "LARP_HEAP_V341_WORKER",
+    "LARP_HEAP_V341_REEVAL",
+    "LARP_PERF_5496",
+    "LARP_HEAP_SCRATCH_PRESSURE_HOLD",
+    "LARP_HEAP_SCRATCH_EMPTY_CARD_FASTPATH",
+    "LARP_HEAP_PRIORITY_GROWTH",
+    "LARP_HEAP_SPLIT_POOLS",
+    "LARP_VRAM_HEAP_FIX",
+    "LARP_HEAP_SEARCH_DIAG",
+    "LARP_HEAP_LOCK_DIAG",
+    "LARP_HEAP_ARENA_DIAG",
+    "LARP_HEAP_V30_DIAG",
+    "LARP_HEAP_V30_TRACE",
+    "LARP_HEAP_V31_DIAG",
+    "LARP_HEAP_V31_GROWTH_DIAG",
+    "LARP_HEAP_V31_PLACEMENT_DIAG",
+    "LARP_HEAP_V31_TRACE",
+    "LARP_HEAP_V32_TRACE",
+    "LARP_HEAP_V33_TEXTURE_DIAG",
     "LARP_UPLOAD_ARENA_SHARED",
     "LARP_UPLOAD_ARENA_AHEAD",
     "LARP_HEAP_GROW_ONE",
@@ -753,6 +798,23 @@ mod tests {
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
+        }
+    }
+
+    #[test]
+    fn heap_profile_only_changes_runtime_identity() {
+        let base = parts();
+        let identity = base.identity();
+        let profile = include_str!("../../../../scripts/heap-v341.psd1");
+        for line in profile.lines() {
+            let Some((key, _)) = line.trim().split_once('=') else { continue };
+            let key = key.trim();
+            if !key.starts_with("LARP_") { continue; }
+            for value in ["0", "1", "64"] {
+                let mut changed = base.clone();
+                changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))]));
+                assert_eq!(changed.identity(), identity, "{key}={value} invalidated warm manifest");
+            }
         }
     }
 

@@ -1,3 +1,4 @@
 # Custom Vodka ports
 - Rohan #4573: https://github.com/larpcity/larp/pull/4573 — LARP_COMMITTED_RT_PLACED_TEST=1.
 - Recording priority #6004: https://github.com/larpcity/larp/pull/6004 — LARP_OPT_RECORD_PRIORITY=0/1/ab; default off; restart to change.
+- Heap V3.4.1: https://github.com/ForthtuN/larp/commit/12a24535251b401ab62cfa182b2a156a067d37fd — opt-in, profile scripts/heap-v341.psd1.
