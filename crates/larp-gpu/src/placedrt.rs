@@ -30,7 +30,7 @@ use windows::core::Interface;
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_COMMITTED_RT_PLACED_TEST");
+        let on = switch_on(std::env::var_os("LARP_COMMITTED_RT_PLACED_TEST").as_deref());
         tracing::info!(
             on,
             "committed render targets (2D, one sample, R8G8B8A8_UNORM, _SRGB, B8G8R8A8_UNORM, \
@@ -39,6 +39,19 @@ pub(crate) fn enabled() -> bool {
         );
         on
     })
+}
+
+// Vodka's GPU crate does not depend on larp-core. Preserve the Larp switch semantics.
+fn switch_on(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(value) = value else { return false };
+    match value.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => true,
+        "" | "0" | "off" | "false" | "no" => false,
+        _ => {
+            tracing::warn!(?value, "LARP_COMMITTED_RT_PLACED_TEST: not a switch word; read as on");
+            true
+        }
+    }
 }
 
 /// The formats measured in #3285.
@@ -503,6 +516,18 @@ mod tests {
             },
             Flags: flags,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn switch_defaults_off_and_matches_larp() {
+        use std::ffi::OsStr;
+        assert!(!switch_on(None));
+        for v in ["", "0", " off ", "FALSE", "no"] {
+            assert!(!switch_on(Some(OsStr::new(v))));
+        }
+        for v in ["1", " ON ", "true", "YES", "unknown"] {
+            assert!(switch_on(Some(OsStr::new(v))));
         }
     }
 

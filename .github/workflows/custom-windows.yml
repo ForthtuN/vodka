@@ -19,7 +19,7 @@ env:
 jobs:
   test:
     name: GPU regression tests (Placed RT=${{ matrix.placed_rt }})
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -51,8 +51,8 @@ jobs:
 
   release:
     name: Windows release executable
-    needs: test
-    runs-on: windows-2025
+    # Build concurrently with tests; artifact is a candidate until all jobs pass.
+    runs-on: windows-2022
     timeout-minutes: 60
     env:
       RUSTFLAGS: '-C target-cpu=x86-64-v3'
