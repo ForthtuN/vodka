@@ -65,8 +65,7 @@ jobs:
 
   release:
     name: Windows release executable
-    # Build only after both full runtime configurations pass.
-    needs: test
+    # Build concurrently; installation requires every CI job to pass.
     runs-on: windows-2022
     timeout-minutes: 60
     env:

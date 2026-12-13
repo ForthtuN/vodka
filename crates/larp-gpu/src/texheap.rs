@@ -1135,7 +1135,12 @@ mod tests {
                 assert_eq!(pool,1);
                 kept.push(target);
                 drop(kept);
-                assert_eq!(snapshot()[2],0);
+                // Snapshot[2] counts backing block capacity, including empty spares.
+                // Verify actual live allocation bytes, not retained backing capacity.
+                let (mut all, mut taken) = (0, 0);
+                larp_d3d12ma_bytes(heaps, &mut all, &mut taken);
+                assert_eq!(taken, 0, "all texture allocations must be returned");
+                assert_eq!(all, snapshot()[2], "retained backing capacity remains accounted");
                 larp_d3d12ma_destroy(heaps);
             }
         }
