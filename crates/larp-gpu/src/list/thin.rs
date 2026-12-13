@@ -80,6 +80,7 @@ pub(crate) fn on() -> bool {
             _ => true,
         };
         if !enabled {
+            tracing::info!("deferred lists: off (LARP_DEFER_LISTS=0)");
             return false;
         }
         // Asked for but no host device yet: said, so a tester does not take a run without it
@@ -128,7 +129,7 @@ pub(crate) fn frame(now: std::time::Instant) {
             score_ours_over_titles = format_args!("{:.3}", v.ratio),
             "deferred lists (auto): {} translate for the next {} s",
             if v.defer { "threads of ours" } else { "the title's threads" },
-            adapt::HOLD.as_secs(),
+            v.hold_for().as_secs(),
         );
     }
 }
