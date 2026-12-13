@@ -2,7 +2,7 @@ name: Vodka Windows custom validation
 
 on:
   push:
-    branches: [work/rohan-placed-rt]
+    branches: [work/rohan-placed-rt, work/vodka-pr6004]
   workflow_dispatch:
 
 permissions:
@@ -18,15 +18,25 @@ env:
 
 jobs:
   test:
-    name: GPU regression tests (Placed RT=${{ matrix.placed_rt }})
+    name: GPU regression tests (${{ matrix.mode }})
     runs-on: windows-2022
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        placed_rt: ['0', '1']
+        include:
+          - mode: original
+            placed_rt: '0'
+            priority: '0'
+          - mode: rohan-baseline
+            placed_rt: '1'
+            priority: '0'
+          - mode: rohan-pr6004
+            placed_rt: '1'
+            priority: '1'
     env:
       LARP_COMMITTED_RT_PLACED_TEST: ${{ matrix.placed_rt }}
+      LARP_OPT_RECORD_PRIORITY: ${{ matrix.priority }}
     defaults:
       run:
         shell: pwsh
@@ -39,6 +49,8 @@ jobs:
       - run: git diff --check ad61e45734ef790fe2de3f16e425eb566e48fc2d HEAD
       - name: Placed RT unit tests
         run: cargo test --locked -p larp-gpu --lib placedrt::tests
+      - name: Recording priority unit tests
+        run: cargo test --locked -p larp-gpu --lib record_priority
       - name: GPU regression suite
         run: cargo test --locked -p larp-gpu --lib -- --test-threads=1
       - name: Runtime and diagnostics compatibility
@@ -95,7 +107,7 @@ jobs:
           "commit=$env:GITHUB_SHA`nbuild_id=$env:VODKA_BUILD_ID" | Set-Content ci-artifact/BUILD.txt -Encoding ascii
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: vodka-rohan-placed-rt-windows-${{ github.sha }}
+          name: vodka-pr6004-windows-${{ github.sha }}
           path: ci-artifact/
           if-no-files-found: error
           retention-days: 7
