@@ -2,7 +2,7 @@ name: Vodka Windows custom validation
 
 on:
   push:
-    branches: [work/vodka-heap-v341]
+    branches: [work/vodka-heap-v341, work/vodka-pipeline-fg]
   workflow_dispatch:
 
 permissions:

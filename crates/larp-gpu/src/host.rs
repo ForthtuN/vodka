@@ -1734,14 +1734,25 @@ pub(crate) const HITCH_PRESENT: usize = 0;
 pub(crate) const HITCH_DLSSFG: usize = 1;
 pub(crate) const HITCH_PREP: usize = 2;
 pub(crate) const HITCH_PRE_PREP: usize = 3;
-pub(crate) const HITCH_GPU_WAIT: usize = 4;
+const HITCH_GPU_SYNC: usize = 4;
 pub(crate) const HITCH_THIN_WAIT: usize = 5;
 pub(crate) const HITCH_REFLEX: usize = 6;
 pub(crate) const HITCH_FRAME_WAIT: usize = 7;
 pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
-static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+// One counter for each relay wait reason (WHY_*). Synchronous submissions
+// use HITCH_GPU_SYNC; summing at the sample preserves the legacy total.
+const HITCH_RELAY_BASE: usize = 10;
+static HITCH_US: [std::sync::atomic::AtomicU64; HITCH_RELAY_BASE + 11] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; HITCH_RELAY_BASE + 11];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Opt-in detailed PSO and Streamline diagnostics; the existing hitch
+/// counters stay available independently of this flag.
+pub(crate) fn stall_diagnostics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_STALL_DIAGNOSTICS").is_ok_and(|v| v == "1"))
+}
 
 #[inline]
 pub(crate) fn note_hitch_us(slot: usize, us: u64) {
@@ -6781,7 +6792,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
-    note_hitch_us(HITCH_GPU_WAIT, us);
+    note_hitch_us(HITCH_RELAY_BASE + why.min(10), us);
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -11578,7 +11589,7 @@ impl Host {
         SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu_us, Ordering::Relaxed);
         note_hitch_us(HITCH_PREP, prep_us);
-        note_hitch_us(HITCH_GPU_WAIT, gpu_us);
+        note_hitch_us(HITCH_GPU_SYNC, gpu_us);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -15083,13 +15094,25 @@ impl Meter {
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.
+                let relay_us = h_us[HITCH_RELAY_BASE..].iter().sum::<u64>();
+                let relay_ms = |why: usize| h_us[HITCH_RELAY_BASE + why] as f64 / 1e3;
                 tracing::warn!(
+                    frame = crate::frame::current(),
                     dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
                     present_ms = format_args!("{:.1}", h_us[HITCH_PRESENT] as f64 / 1e3),
                     dlssfg_ms = format_args!("{:.1}", h_us[HITCH_DLSSFG] as f64 / 1e3),
                     prep_ms = format_args!("{:.1}", h_us[HITCH_PREP] as f64 / 1e3),
                     pre_prep_ms = format_args!("{:.1}", h_us[HITCH_PRE_PREP] as f64 / 1e3),
-                    gpu_wait_ms = format_args!("{:.1}", h_us[HITCH_GPU_WAIT] as f64 / 1e3),
+                    gpu_wait_ms = format_args!("{:.1}", (h_us[HITCH_GPU_SYNC] + relay_us) as f64 / 1e3),
+                    gpu_sync_ms = format_args!("{:.1}", h_us[HITCH_GPU_SYNC] as f64 / 1e3),
+                    gpu_relay_ms = format_args!("{:.1}", relay_us as f64 / 1e3),
+                    relay_sync_ms = format_args!("{:.1}", relay_ms(WHY_SYNC)),
+                    relay_value_ms = format_args!("{:.1}", relay_ms(WHY_VALUE)),
+                    relay_stale_ms = format_args!("{:.1}", relay_ms(WHY_STALE)),
+                    relay_read_ms = format_args!("{:.1}", relay_ms(WHY_READ)),
+                    relay_run_ms = format_args!("{:.1}", relay_ms(WHY_RUN)),
+                    relay_most_ms = format_args!("{:.1}", relay_ms(WHY_MOST)),
+                    relay_fence_ms = format_args!("{:.1}", relay_ms(WHY_FENCE)),
                     thin_wait_ms = format_args!("{:.1}", h_us[HITCH_THIN_WAIT] as f64 / 1e3),
                     reflex_ms = format_args!("{:.1}", h_us[HITCH_REFLEX] as f64 / 1e3),
                     frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
@@ -15103,6 +15126,25 @@ impl Meter {
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"
                 );
+                if stall_diagnostics() && h_us[HITCH_GPU_SYNC] + relay_us >= 60_000 {
+                    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+                    if let Ok(mut last) = LAST.try_lock() {
+                        if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
+                            *last = Some(std::time::Instant::now());
+                            if let Some(host) = HOST.get().and_then(Option::as_ref) {
+                                let began = std::time::Instant::now();
+                                let signalled = host.signalled.each_ref().map(|f| f.load(Ordering::Acquire));
+                                // SAFETY: read-only queries on our live fences.
+                                let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+                                let memory = host.video_memory_groups();
+                                tracing::info!(frame = crate::frame::current(), ?signalled, ?completed,
+                                    memory_groups_bytes = ?memory, fg = ?crate::dlssfg::running(),
+                                    generated_each = crate::dlssfg::generated_each(), query_us = began.elapsed().as_micros() as u64,
+                                    "GPU diagnostic: post-hitch queue and memory snapshot (graphics, compute)");
+                            }
+                        }
+                    }
+                }
             }
         }
         #[cfg(feature = "diagnostics")]

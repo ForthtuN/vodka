@@ -910,12 +910,19 @@ impl HostPipeline {
                 s.translated()
             }
         }
+        let translating = super::make::stall_stage_start();
         let can_fallback =
             !fallback && stages.iter().any(|&(s, _, q)| !q && s.translated().is_some_and(|t| t.replaced));
         for &(s, _, quad) in &stages {
-            translation(s, quad, fallback)?;
+            if translation(s, quad, fallback).is_none() {
+                super::make::stall_stage_end(translating, "translation", "unavailable");
+                return None;
+            }
         }
+        super::make::stall_stage_end(translating, "translation", "including shared shader waits");
+        let emitting = super::make::stall_stage_start();
         let dxils: Vec<Option<Arc<[u8]>>> = stages.iter().map(|&(s, _, quad)| s.dxil_bytes(quad, fallback)).collect();
+        super::make::stall_stage_end(emitting, "dxil", "including shared shader waits");
         if dxils.iter().any(Option::is_none) {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
@@ -923,6 +930,7 @@ impl HostPipeline {
         if compute.is_none() && g.is_none() {
             return refuse("graphics state not kept (plain description)", shaders);
         }
+        let root_preparing = super::make::stall_stage_start();
         let host = host()?;
         let any_stage_stores = stages.iter().any(|&(s, _, quad)| translation(s, quad, fallback).is_none_or(|t| t.stores));
         // System root SRVs bound to the same GPU VA in every stage (the heap's
@@ -1144,7 +1152,11 @@ impl HostPipeline {
         let has_inputs =
             compute.is_none() && mesh.is_none() && !zero_gs_rect && g.is_some_and(|g| !g.inputs.is_empty());
         let flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {
+        super::make::stall_stage_end(root_preparing, "root_prepare", "");
+        let rooting = super::make::stall_stage_start();
+        let root_result = root_signature(&host.device, &params, &samplers, flags);
+        super::make::stall_stage_end(rooting, "root_signature", "");
+        let (root, root_blob) = match root_result {
             Ok(root) => root,
             Err(e) if can_fallback => {
                 tracing::warn!(
