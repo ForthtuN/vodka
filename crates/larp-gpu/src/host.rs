@@ -15239,6 +15239,10 @@ impl Meter {
             scratch_budget::report();
         }
         crate::heaps::second();
+        if crate::perf_flags::heap_tuning() {
+            crate::texevents::report_upload_ahead();
+            crate::texheap::report_placement_diag();
+        }
         crate::heapfeed::line(frames);
         crate::shadow::object_direct_line(frames);
         copy_line(frames);
