@@ -326,6 +326,12 @@ pub(crate) fn writes(i: u32) -> u64 {
     PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
 }
 
+/// A zero-length write does not touch any persistent table. An address
+/// near u64::MAX must not wrap into an unrelated table.
+fn write_end(dst: u64, len: u64) -> Option<u64> {
+    (len != 0).then(|| dst.saturating_add(len))
+}
+
 /// The device is about to write the view descriptors `[dst, dst + len)`
 /// (bytes): in a rewrite of a global table, each persistent table they meet is
 /// kept from draws until the rewrite ends.
@@ -336,7 +342,7 @@ pub(crate) fn will_write(dst: u64, len: u64) {
     let Some(p) = persistent() else {
         return;
     };
-    let end = dst + len;
+    let Some(end) = write_end(dst, len) else { return };
     if end <= p.low || dst >= p.high {
         return;
     }
@@ -354,7 +360,7 @@ pub(crate) fn written(dst: u64, len: u64) {
     let Some(p) = PERSISTENT.get() else {
         return;
     };
-    let end = dst + len;
+    let Some(end) = write_end(dst, len) else { return };
     if end <= p.low || dst >= p.high {
         return;
     }
@@ -581,4 +587,16 @@ pub(crate) fn report(frames: f64) {
         "descriptor tables from the title's fills (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
         text(&since(&SEEN, frames))
     );
+}
+
+#[cfg(test)]
+mod write_range_tests {
+    use super::write_end;
+
+    #[test]
+    fn empty_and_overflowing_writes_do_not_wrap() {
+        assert_eq!(write_end(42, 0), None);
+        assert_eq!(write_end(42, 8), Some(50));
+        assert_eq!(write_end(u64::MAX - 2, 8), Some(u64::MAX));
+    }
 }

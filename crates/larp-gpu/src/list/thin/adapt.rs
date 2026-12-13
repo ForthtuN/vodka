@@ -115,6 +115,12 @@ pub(super) struct Verdict {
     pub(super) ratio: f64,
 }
 
+impl Verdict {
+    pub(super) fn hold_for(&self) -> Duration {
+        if self.pairs * 2 < PAIRS { RETRY } else { HOLD }
+    }
+}
+
 /// Decides from pairs of (deferring, not) windows.
 pub(super) fn verdict(pairs: &[(Window, Window)]) -> Verdict {
     let mut ratios: Vec<f64> = pairs
@@ -222,7 +228,7 @@ impl Adapt {
                 }
                 let v = verdict(pairs);
                 self.defer = v.defer;
-                let next = if v.pairs * 2 < PAIRS { RETRY } else { HOLD };
+                let next = v.hold_for();
                 self.phase = Phase::Keeping { until: now + next };
                 Some(v)
             }
