@@ -14641,6 +14641,45 @@ impl Host {
         }
     }
 
+    /// Optional worker-only allocation from existing free Upload capacity.
+    /// No new heap, no committed fallback, no mandatory refusal latch.
+    pub(crate) fn upload_buffer_ahead(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let buffer = crate::heaps::upload_existing(&self.device, Pool::Upload, size)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a live upload buffer, mapped whole. Publish only after mapping.
+        unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
+        MADE[0].fetch_add(1, Ordering::Relaxed);
+        MADE[1].fetch_add(size, Ordering::Relaxed);
+        note_buffer("upload", &buffer, size);
+        Some((buffer, data.cast()))
+    }
+
+    /// Keep NoFit distinct from actual creation or mapping failure.
+    pub(crate) fn upload_buffer_ahead_v28(
+        &self, size: u64,
+    ) -> Result<(ID3D12Resource, *mut u8), crate::heaps::UploadAheadError> {
+        let buffer = crate::heaps::upload_existing_v28(&self.device, Pool::Upload, size)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: live upload buffer, mapped whole, not previously published.
+        unsafe { buffer.Map(0, None, Some(&mut data)) }
+            .map_err(|_| crate::heaps::UploadAheadError::Failed)?;
+        MADE[0].fetch_add(1, Ordering::Relaxed);
+        MADE[1].fetch_add(size, Ordering::Relaxed);
+        note_buffer("upload", &buffer, size);
+        Ok((buffer, data.cast()))
+    }
+
+    pub(crate) fn prepare_upload_heap_ahead(&self, size: u64) -> Result<(), crate::heaps::UploadAheadError> {
+        crate::heaps::prepare_upload_heap(&self.device, size)
+    }
+
+    pub(crate) fn prepare_upload_heap_predicted(
+        &self, size: u64, demand_bytes: u64,
+    ) -> crate::heaps::UploadPreparationResult {
+        crate::heaps::prepare_upload_heap_predicted(&self.device, size, demand_bytes)
+    }
+
+
     /// A buffer in the upload heap, mapped for writing, counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]
