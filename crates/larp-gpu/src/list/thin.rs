@@ -1490,6 +1490,7 @@ extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HR
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    super::record_priority::recording_priority();
     // SAFETY: the title passes one of our lists.
     let kind = unsafe { (*this.cast::<List>()).kind };
     front(this).begin(kind, pipeline);
@@ -1851,9 +1852,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
             RESET => {
-                // (Only whether there is an allocator is looked at.)
-                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-                super::reset(list, allocator, w[0] as This);
+                super::reset_recording(list, w[0] as This);
             }
             CLOSE => {
                 super::close(list);
