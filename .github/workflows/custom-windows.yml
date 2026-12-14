@@ -2,7 +2,7 @@ name: Vodka Windows custom validation
 
 on:
   push:
-    branches: [work/vodka-heap-v341, work/vodka-pipeline-fg]
+    branches: [work/vodka-heap-v341, work/vodka-pipeline-fg, work/vodka-v071-custom]
   workflow_dispatch:
 
 permissions:
@@ -64,10 +64,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   release:
-    name: Windows release executable
+    name: Windows release executable and portable package
     # Build concurrently; installation requires every CI job to pass.
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       RUSTFLAGS: '-C target-cpu=x86-64-v3'
       CARGO_PROFILE_RELEASE_LTO: fat
@@ -82,34 +82,40 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
       - run: git diff --check ad61e45734ef790fe2de3f16e425eb566e48fc2d HEAD
-      - name: Build exact commit using Vodka release flags
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install pnpm
+        run: npm install --global pnpm@11.21.0
+      - name: Build exact commit using upstream Vodka portable packaging
         run: |
           $commit = (git rev-parse HEAD).Trim()
           if ($commit -ne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
-          $env:VODKA_BUILD_ID = $commit.Substring(0,12) + '-' + [datetime]::UtcNow.ToString('yyyyMMddHHmmss')
-          "VODKA_BUILD_ID=$env:VODKA_BUILD_ID" >> $env:GITHUB_ENV
-          cargo build --locked --release -p larp --target x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/build-release.ps1 -SkipInstaller
       - name: Smoke test, embedded build ID and SHA-256
         run: |
-          $exe = 'target/x86_64-pc-windows-msvc/release/vodka.exe'
+          $exe = 'dist/vodka-win64/vodka.exe'
           & $exe --help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe).Path)
           $body = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
           $ids = @([regex]::Matches($body, 'VODKA-BUILD-ID:([0-9a-f]{12}-\d{14});') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
-          if ($ids.Count -ne 1 -or $ids[0] -ne $env:VODKA_BUILD_ID) { throw 'Build ID mismatch' }
+          if ($ids.Count -ne 1 -or -not $ids[0].StartsWith($env:GITHUB_SHA.Substring(0,12) + '-')) { throw 'Build ID mismatch' }
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
           git rev-parse HEAD
-          Write-Host "Build ID: $env:VODKA_BUILD_ID"
+          Write-Host "Build ID: $($ids[0])"
           Write-Host "SHA256: $hash"
           New-Item -ItemType Directory -Path ci-artifact -Force | Out-Null
           Copy-Item $exe ci-artifact/vodka.exe
           "$hash  vodka.exe" | Set-Content ci-artifact/SHA256SUMS.txt -Encoding ascii
-          "commit=$env:GITHUB_SHA`nbuild_id=$env:VODKA_BUILD_ID" | Set-Content ci-artifact/BUILD.txt -Encoding ascii
+          "commit=$env:GITHUB_SHA`nbuild_id=$($ids[0])" | Set-Content ci-artifact/BUILD.txt -Encoding ascii
+          Copy-Item dist/vodka-win64.zip ci-artifact/vodka-win64.zip
+          $zipHash = (Get-FileHash ci-artifact/vodka-win64.zip -Algorithm SHA256).Hash
+          "$zipHash  vodka-win64.zip" | Add-Content ci-artifact/SHA256SUMS.txt -Encoding ascii
+          Copy-Item scripts/heap-v341.psd1 ci-artifact/heap-v341.psd1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: vodka-heap-v341-windows-${{ github.sha }}
+          name: vodka-v071-custom-windows-${{ github.sha }}
           path: ci-artifact/
           if-no-files-found: error
           retention-days: 7

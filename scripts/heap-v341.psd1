@@ -2,6 +2,8 @@
     # Rohan and recording priority remain independent of Heap.
     LARP_COMMITTED_RT_PLACED_TEST = '1'
     LARP_OPT_RECORD_PRIORITY = '1'
+    # Do not combine the new upstream phase-scoped priority with our tested port.
+    LARP_RECORD_PRIORITY = '0'
     LARP_ALIAS_SHARE = '0'
 
     LARP_HEAP_TUNING = '1'
