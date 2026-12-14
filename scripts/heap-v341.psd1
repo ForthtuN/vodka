@@ -4,6 +4,10 @@
     LARP_OPT_RECORD_PRIORITY = '1'
     # Do not combine the new upstream phase-scoped priority with our tested port.
     LARP_RECORD_PRIORITY = '0'
+    # Keep the previously tested translator scheduling; upstream Demand is an independent experiment.
+    LARP_THIN_PRIORITY = '1'
+    LARP_THIN_EARLY_PRIORITY = '0'
+    LARP_THIN_LARGEST_FIRST = '1'
     LARP_ALIAS_SHARE = '0'
 
     LARP_HEAP_TUNING = '1'

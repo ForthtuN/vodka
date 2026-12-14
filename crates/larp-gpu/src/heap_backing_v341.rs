@@ -119,13 +119,15 @@ impl Heap {
                 PREDICTED_REUSED.fetch_add(1, Ordering::Relaxed);
             }
             if let Some(born) = self.empty_since_ms.take() {
-                reserve_v30::reserve_reused(reserve_now_ms(), born, self.size, 0, 0);
+                if reserve_tracking() {
+                    reserve_v30::reserve_reused(reserve_now_ms(), born, self.size, 0, 0);
+                }
             }
         }
     }
 
     fn note_empty(&mut self, kind: usize) {
-        if kind == Kind::Upload as usize && reserve_tracking() && self.empty() {
+        if kind == Kind::Upload as usize && self.empty() {
             self.empty_since_ms = Some(reserve_now_ms());
         }
     }
@@ -135,7 +137,7 @@ impl Heap {
             if self.predicted_unused {
                 PREDICTED_UNUSED_TRIM.fetch_add(1, Ordering::Relaxed);
             }
-            if let Some(born) = self.empty_since_ms {
+            if reserve_tracking() && let Some(born) = self.empty_since_ms {
                 reserve_v30::reserve_trimmed(reserve_now_ms(), born, self.size);
             }
         }
@@ -917,6 +919,12 @@ fn retained_empty_limit(limit: usize, reserved: bool) -> usize {
     limit.min(UPLOAD_EMPTY_CAP - usize::from(reserved))
 }
 
+// V341 keeps its own one/two-spare policy with healthy memory. The upstream
+// pressure sample may lower that policy, but must never increase it.
+fn pressured_empty_limit(limit: usize, pressure_limit: usize) -> usize {
+    limit.min(pressure_limit)
+}
+
 fn precreate_ram_ok(available: Option<u64>, before: bool) -> bool {
     let floor = EXTRA_UPLOAD_RAM_FLOOR + if before { HEAP } else { 0 };
     available.is_some_and(|bytes| bytes >= floor)
@@ -1443,12 +1451,25 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
             UPLOAD_LIVE.fetch_sub(len, Ordering::Relaxed);
         }
         let limit = retained_empty_limit(empty_limit(kind, pool.keep_extra_empty, over_target), pool.precreate_reserved);
-        let other_empty = || pool.heaps.iter().enumerate()
-            .filter(|(i, h)| *i != heap && h.as_ref().is_some_and(Heap::empty)).take(limit).count();
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() >= limit {
-            let removed = pool.heaps[heap].take();
+        let pressure_limit = super::UPLOAD_SPARES.load(Ordering::Relaxed);
+        let retire = if pool.heaps[heap].as_ref().is_some_and(Heap::empty) {
+            let others = pool.heaps.iter().enumerate().filter_map(|(i, h)| {
+                (i != heap && h.as_ref().is_some_and(Heap::empty)).then_some(i)
+            });
+            if kind == Kind::Upload as usize && pressure_limit < super::UPLOAD_LIMIT {
+                super::retire_on_return(pressured_empty_limit(limit, pressure_limit), heap, others)
+            } else if others.take(limit).count() >= limit {
+                Some(heap)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(retire) = retire {
+            let removed = pool.heaps[retire].take();
             if let Some(h) = &removed { h.note_trim(kind); }
-            trace::event(trace::Event::HeapRemove,trace::heap_id(kind,heap),kind as u64,0,0,0);
+            trace::event(trace::Event::HeapRemove,trace::heap_id(kind,retire),kind as u64,0,0,0);
             removed
         } else {
             None
@@ -1456,10 +1477,13 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
+        if kind == Kind::Upload as usize {
+            retire_uploads(vec![h]);
+            return;
+        }
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
-        let _diag = (kind == Kind::Upload as usize).then(|| BackingTiming::new("heaps.upload_release_heap"));
         drop(h);
     }
 }
@@ -1468,14 +1492,19 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
 /// taking POOLS and release only fully empty surplus heaps after unlocking.
 /// A failed memory query conservatively restores the legacy one-spare rule.
 pub(super) fn trim_upload_spares() {
-    if !crate::perf_flags::heap_v27() { return; }
+    let pressure_limit = super::UPLOAD_SPARES.load(Ordering::Relaxed);
+    let pressure = pressure_limit < super::UPLOAD_LIMIT;
+    let retain = crate::perf_flags::heap_v27();
+    if !retain && !pressure { return; }
     let available = crate::host::available_physical_ram();
     trace::event(trace::Event::Ram,available.unwrap_or(u64::MAX),0,0,0,0);
     let adaptive = crate::perf_flags::heap_v30_adaptive();
-    let now = if adaptive { reserve_now_ms() } else { 0 };
+    let now = reserve_now_ms();
     let (released, changed, kept_empty, keep_extra) = {
         let mut pool = pool_lock::lock(Kind::Upload as usize, pool_lock::Op::Trim);
-        let keep_extra = if adaptive {
+        let keep_extra = if pressure || !retain {
+            false
+        } else if adaptive {
             reserve_v30::reserve_limit(reserve_v30::AdaptiveInput {
                 available_ram: available, previous_limit: if pool.keep_extra_empty {2} else {1},
                 recently_reused: reserve_v30::recently_reused(now), predicted_demand: predicted_demand(now),
@@ -1483,13 +1512,23 @@ pub(super) fn trim_upload_spares() {
         } else { extra_upload_spare(available) };
         let changed = pool.keep_extra_empty != keep_extra;
         pool.keep_extra_empty = keep_extra;
-        trace::event(trace::Event::ReserveLimit,1,if keep_extra {2}else{1},u64::from(pool.precreate_reserved),available.unwrap_or(u64::MAX),0);
-        let limit = retained_empty_limit(empty_limit(Kind::Upload as usize, keep_extra, false), pool.precreate_reserved);
+        let limit = pressured_empty_limit(empty_limit(Kind::Upload as usize, keep_extra, false), pressure_limit);
+        trace::event(trace::Event::ReserveLimit,1,limit as u64,u64::from(pool.precreate_reserved),available.unwrap_or(u64::MAX),0);
+        let limit = retained_empty_limit(limit, pool.precreate_reserved);
+        let newest = if pressure && limit == 1 {
+            pool.heaps.iter().enumerate().filter_map(|(i, slot)| {
+                slot.as_ref().filter(|h| h.empty()).map(|h| (i, h.empty_since_ms))
+            }).max_by_key(|&(_, since)| since).map(|(i, _)| i)
+        } else { None };
         let mut released = Vec::new();
         let mut retained = 0;
         for (i, slot) in pool.heaps.iter_mut().enumerate() {
             if !slot.as_ref().is_some_and(Heap::empty) { continue; }
-            if retained < limit { retained += 1; continue; }
+            if pressure {
+                if !super::trim_upload(1, slot.as_ref().and_then(|h| h.empty_since_ms), now, limit, newest == Some(i)) {
+                    continue;
+                }
+            } else if retained < limit { retained += 1; continue; }
             if let Some(h) = slot.take() {
                 h.note_trim(Kind::Upload as usize);
                 trace::event(trace::Event::HeapRemove,trace::heap_id(Kind::Upload as usize,i),Kind::Upload as u64,0,0,0);
@@ -1513,31 +1552,48 @@ pub(super) fn trim_upload_spares() {
     }
 }
 
-// Keep Vodka's bounded background release on the periodic path. Driver
+// Use the shared upstream byte budget on return and periodic paths. Driver
 // release can block; pool removal and tracing have already completed.
 // Optional precreate discards remain synchronous until their reservation ends.
-fn retire_uploads(heaps: Vec<Heap>) {
-    use std::sync::{OnceLock, mpsc};
-    static REAPER: OnceLock<Option<mpsc::SyncSender<Vec<Heap>>>> = OnceLock::new();
-    let release_all = |batch: Vec<Heap>| {
-        for h in batch {
+struct UploadReleaseBatch {
+    heaps: Vec<Heap>,
+    reservation: Option<super::DeferredBytes<'static>>,
+}
+
+impl Drop for UploadReleaseBatch {
+    fn drop(&mut self) {
+        for h in self.heaps.drain(..) {
             crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Pc, h.size);
             COUNT[3].fetch_add(1, Ordering::Relaxed);
             let _diag = BackingTiming::new("heaps.upload_release_heap");
             drop(h);
         }
-    };
+        // The reservation is released only after all driver destruction.
+    }
+}
+
+fn retire_uploads(heaps: Vec<Heap>) {
+    use std::sync::{OnceLock, mpsc};
+    static REAPER: OnceLock<Option<mpsc::SyncSender<UploadReleaseBatch>>> = OnceLock::new();
+    let bytes = heaps.iter().map(|h| h.size).sum();
+    let batch = UploadReleaseBatch { heaps, reservation: super::reserve_heap_release(bytes) };
+    if batch.reservation.is_none() { return; }
     let worker = REAPER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::sync_channel(8);
         std::thread::Builder::new().name("larp-upload-release-v341".into())
-            .spawn(move || rx.into_iter().for_each(release_all)).ok().map(|_| tx)
+            .spawn(move || {
+                // SAFETY: lower only this background reaper thread's priority.
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                rx.into_iter().for_each(drop);
+            }).ok().map(|_| tx)
     });
-    match worker {
-        Some(tx) => match tx.try_send(heaps) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(batch) | mpsc::TrySendError::Disconnected(batch)) => release_all(batch),
-        },
-        None => release_all(heaps),
+    if let Some(tx) = worker {
+        let _ = tx.try_send(batch);
     }
 }
 
@@ -1734,12 +1790,16 @@ fn prepare_upload_heap_inner(device: &ID3D12Device, size: u64, mut prediction: O
     if optional_deferred(defer) { return Err(NoFit); }
     let available = crate::host::available_physical_ram();
     trace::event(trace::Event::Ram,available.unwrap_or(u64::MAX),0,0,0,0);
-    if !priority_ram_ok(available, true, priority) {
+    if !super::upload_growth_allowed() || !priority_ram_ok(available, true, priority) {
         count(PRE_PRESSURE);
         return Err(Failed);
     }
     {
         let mut pool = measured_pool(Kind::Upload as usize, pool_lock::Op::Reserve);
+        if !super::upload_growth_allowed() {
+            count(PRE_PRESSURE);
+            return Err(Failed);
+        }
         let decision = match pool.preparation_decision(len, pool.precreate_reserved, prediction, true) {
             // Genuine NoFit still uses the original policy, in this same
             // reservation attempt. Never issue a second speculative create.
@@ -1769,7 +1829,7 @@ fn prepare_upload_heap_inner(device: &ID3D12Device, size: u64, mut prediction: O
     if parallel { drop(gate.take()); }
     let available = crate::host::available_physical_ram();
     trace::event(trace::Event::Ram,available.unwrap_or(u64::MAX),0,0,0,0);
-    if !priority_ram_ok(available, true, priority) {
+    if !super::upload_growth_allowed() || !priority_ram_ok(available, true, priority) {
         count(PRE_PRESSURE);
         return Err(Failed);
     }
@@ -1802,6 +1862,10 @@ fn prepare_upload_heap_inner(device: &ID3D12Device, size: u64, mut prediction: O
         }
     }
     if optional_deferred(priority || join) { return Err(NoFit); }
+    if !super::upload_growth_allowed() {
+        count(PRE_PRESSURE);
+        return Err(Failed);
+    }
     // Linearize cross-family admission as late as possible. A texture request
     // arriving afterwards may proceed immediately; never wait for this guard.
     let Some(cross_growth) = growth_v33::try_optional_growth() else { return Err(NoFit); };
@@ -1818,7 +1882,7 @@ fn prepare_upload_heap_inner(device: &ID3D12Device, size: u64, mut prediction: O
     trace::event(trace::Event::Ram,available.unwrap_or(u64::MAX),0,0,0,0);
     let result = {
         let mut pool = measured_pool(Kind::Upload as usize, pool_lock::Op::Install);
-        if !priority_ram_ok(available, false, priority) {
+        if !super::upload_growth_allowed() || !priority_ram_ok(available, false, priority) {
             count(PRE_PRESSURE);
             Err(Failed)
         } else {
@@ -1844,7 +1908,7 @@ fn prepare_upload_heap_inner(device: &ID3D12Device, size: u64, mut prediction: O
                 PrecreateDecision::NotEarly => Err(NoFit),
                 PrecreateDecision::Make => {
                     let number = pool.install(Heap { heap, size, free: Free::first_taken(size, 0),
-                        empty_since_ms: reserve_tracking().then(reserve_now_ms),
+                        empty_since_ms: Some(reserve_now_ms()),
                         join_generation: completion.as_ref().map_or(0, |c| c.generation),
                         predicted_unused: prediction.is_some() });
                     trace::event(trace::Event::HeapInstall,trace::heap_id(Kind::Upload as usize,number),size,Kind::Upload as u64,1,0);
