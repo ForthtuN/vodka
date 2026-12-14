@@ -7,7 +7,7 @@
     # Keep the previously tested translator scheduling; upstream Demand is an independent experiment.
     LARP_THIN_PRIORITY = '1'
     LARP_THIN_EARLY_PRIORITY = '0'
-    LARP_THIN_LARGEST_FIRST = '1'
+    LARP_THIN_LARGEST_FIRST = '0'
     LARP_ALIAS_SHARE = '0'
 
     LARP_HEAP_TUNING = '1'

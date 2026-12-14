@@ -6,4 +6,4 @@
 - [Vodka v0.7.1](https://github.com/skuza-oss/vodka/releases/tag/v0.7.1): keep upstream `LARP_RECORD_PRIORITY=0` when using #6004.
 - Adapt post-hitch diagnostics to v0.7.1's fallible host initialization.
 - [Vodka v0.7.3](https://github.com/skuza-oss/vodka/releases/tag/v0.7.3): retain custom Heap, Rohan, recording priority and stall diagnostics.
-- Preserve translator priority via `LARP_THIN_PRIORITY=1` ([#2352](https://github.com/skuza-oss/vodka/pull/2352)); keep Early off and Largest First on.
+- Preserve translator priority via `LARP_THIN_PRIORITY=1` ([#2352](https://github.com/skuza-oss/vodka/pull/2352)); keep Early and Largest First off.
