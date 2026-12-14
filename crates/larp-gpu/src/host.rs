@@ -15400,7 +15400,7 @@ impl Meter {
                     if let Ok(mut last) = LAST.try_lock() {
                         if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
                             *last = Some(std::time::Instant::now());
-                            if let Some(host) = HOST.get().and_then(Option::as_ref) {
+                            if let Some(host) = HOST.get().and_then(|h| h.as_ref().ok()) {
                                 let began = std::time::Instant::now();
                                 let signalled = host.signalled.each_ref().map(|f| f.load(Ordering::Acquire));
                                 // SAFETY: read-only queries on our live fences.
