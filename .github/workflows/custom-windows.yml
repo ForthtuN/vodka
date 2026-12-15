@@ -2,7 +2,7 @@ name: Vodka Windows custom validation
 
 on:
   push:
-    branches: [work/vodka-heap-v341, work/vodka-pipeline-fg, work/vodka-v071-custom, work/vodka-v073-custom]
+    branches: [work/vodka-heap-v341, work/vodka-pipeline-fg, work/vodka-v071-custom, work/vodka-v073-custom, work/vodka-v074-custom]
   workflow_dispatch:
 
 permissions:
@@ -58,6 +58,10 @@ jobs:
       - name: Runtime and diagnostics compatibility
         if: matrix.heap == '0'
         run: |
+          cargo test --locked -p larp-formats --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-hle --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo check --locked -p larp --features diagnostics
@@ -115,7 +119,7 @@ jobs:
           Copy-Item scripts/heap-v341.psd1 ci-artifact/heap-v341.psd1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: vodka-v073-custom-windows-${{ github.sha }}
+          name: vodka-v074-custom-windows-${{ github.sha }}
           path: ci-artifact/
           if-no-files-found: error
           retention-days: 7

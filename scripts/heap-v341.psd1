@@ -1,10 +1,12 @@
 @{
-    # Rohan and recording priority remain independent of Heap.
+    # Rohan, #6004 and audio worker priority remain independent of Heap.
     LARP_COMMITTED_RT_PLACED_TEST = '1'
     LARP_OPT_RECORD_PRIORITY = '1'
+    LARP_AUDIO_PRIORITY = '1'
+    LARP_SUBRENDER_BOOST_PRIORITY = 'above'
     # Do not combine the new upstream phase-scoped priority with our tested port.
     LARP_RECORD_PRIORITY = '0'
-    # Keep the previously tested translator scheduling; upstream Demand is an independent experiment.
+    # Preserve the pre-Demand translator priority on this CPU-bound 8C/16T system.
     LARP_THIN_PRIORITY = '1'
     LARP_THIN_EARLY_PRIORITY = '0'
     LARP_THIN_LARGEST_FIRST = '0'
