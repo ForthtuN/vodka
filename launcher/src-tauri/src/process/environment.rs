@@ -68,6 +68,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_SHADER_REPLACE",
     "LARP_DATA_DIR",
     "LARP_DLSS_PATH",
+    "LARP_LATEWARP_PATH",
     "LARP_FSR_PATH",
     "LARP_XESS_PATH",
     "LARP_STREAMLINE_DIR",
