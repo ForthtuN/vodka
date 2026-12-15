@@ -102,8 +102,6 @@ jobs:
           pnpm test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
-      - name: Launcher Tauri regression tests
-        run: cargo test --locked --manifest-path launcher/src-tauri/Cargo.toml
       - name: Smoke test, embedded build ID and SHA-256
         run: |
           $exe = 'dist/vodka-win64/vodka.exe'
@@ -131,3 +129,5 @@ jobs:
           path: ci-artifact/
           if-no-files-found: error
           retention-days: 7
+      - name: Launcher Tauri regression tests
+        run: cargo test --locked --manifest-path launcher/src-tauri/Cargo.toml
