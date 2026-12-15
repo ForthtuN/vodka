@@ -10,5 +10,5 @@
 - Port launcher-only [PR #2598](https://github.com/skuza-oss/vodka/pull/2598): RTX 40/50 native DLSS FG 2× skips MFG-Unlocker without changing saved 3×/4× preference.
 - Resolve `nvngx_latewarp.dll` independently from `nvngx_dlss.dll` so the optional Frame Warp runtime works with split runtime folders.
 - Align the 16/18-thread texture-reader regression test with upstream [#2600](https://github.com/skuza-oss/vodka/pull/2600), and the 74-column F10 status text with [#2613](https://github.com/skuza-oss/vodka/pull/2613).
-- Preserve translator priority via `LARP_THIN_PRIORITY=1` ([#2352](https://github.com/skuza-oss/vodka/pull/2352)); keep Early and Largest First off.
+- Keep translator priority at Demand (default) so background work yields to title threads; keep Early and Largest First off for the tested FIFO baseline.
 - Enable v0.7.4 audio worker priority (retained in 0.7.5); retain 8 subrender workers on this 16-thread CPU.

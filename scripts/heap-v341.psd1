@@ -6,8 +6,8 @@
     LARP_SUBRENDER_BOOST_PRIORITY = 'above'
     # Do not combine the new upstream phase-scoped priority with our tested port.
     LARP_RECORD_PRIORITY = '0'
-    # Preserve the pre-Demand translator priority on this CPU-bound 8C/16T system.
-    LARP_THIN_PRIORITY = '1'
+    # Demand keeps background translation at NORMAL and boosts only blocked work.
+    LARP_THIN_PRIORITY = 'demand'
     LARP_THIN_EARLY_PRIORITY = '0'
     LARP_THIN_LARGEST_FIRST = '0'
     LARP_ALIAS_SHARE = '0'
