@@ -2,7 +2,7 @@ name: Vodka Windows custom validation
 
 on:
   push:
-    branches: [work/vodka-heap-v341, work/vodka-pipeline-fg, work/vodka-v071-custom, work/vodka-v073-custom, work/vodka-v074-custom]
+    branches: [work/vodka-heap-v341, work/vodka-pipeline-fg, work/vodka-v071-custom, work/vodka-v073-custom, work/vodka-v075-custom]
   workflow_dispatch:
 
 permissions:
@@ -119,7 +119,7 @@ jobs:
           Copy-Item scripts/heap-v341.psd1 ci-artifact/heap-v341.psd1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: vodka-v074-custom-windows-${{ github.sha }}
+          name: vodka-v075-custom-windows-${{ github.sha }}
           path: ci-artifact/
           if-no-files-found: error
           retention-days: 7
