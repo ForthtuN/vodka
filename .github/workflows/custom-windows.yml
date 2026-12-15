@@ -4,6 +4,12 @@ on:
   push:
     branches: [work/vodka-heap-v341, work/vodka-pipeline-fg, work/vodka-v071-custom, work/vodka-v073-custom, work/vodka-v075-custom]
   workflow_dispatch:
+    inputs:
+      tests_only:
+        description: Run regression suites without rebuilding the release package
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -69,6 +75,7 @@ jobs:
 
   release:
     name: Windows release executable and portable package
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.tests_only != true }}
     # Build concurrently; installation requires every CI job to pass.
     runs-on: windows-2022
     timeout-minutes: 90
@@ -129,5 +136,19 @@ jobs:
           path: ci-artifact/
           if-no-files-found: error
           retention-days: 7
+
+  tauri:
+    name: Launcher Tauri regression
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
       - name: Launcher Tauri regression tests
         run: cargo test --locked --manifest-path launcher/src-tauri/Cargo.toml
