@@ -281,6 +281,8 @@ pub(super) fn build(
         .unwrap_or_else(|| root.join("xess"));
     let streamline_dir =
         resolve_runtime_dir(root, &paths.game_dir, "streamline", "sl.interposer.dll");
+    let latewarp_dir =
+        resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_latewarp.dll");
     child
         .env(
             "LARP_DLSS_PATH",
@@ -303,6 +305,13 @@ pub(super) fn build(
             ctx.inherited("LARP_STREAMLINE_DIR")
                 .unwrap_or(dir.as_os_str()),
         );
+    }
+    let latewarp_override = ctx
+        .inherited("LARP_LATEWARP_PATH")
+        .is_some_and(|path| !path.is_empty())
+        || std::env::var_os("LARP_LATEWARP_PATH").is_some_and(|path| !path.is_empty());
+    if !latewarp_override && let Some(ref dir) = latewarp_dir {
+        child.env("LARP_LATEWARP_PATH", dir);
     }
     let saved_settings = if paths.data_dir.is_absolute() {
         settings::load(&paths.data_dir).unwrap_or_default()

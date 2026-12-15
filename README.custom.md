@@ -8,5 +8,6 @@
 - [Vodka v0.7.5](https://github.com/skuza-oss/vodka/releases/tag/v0.7.5): retain custom Heap, Rohan, #6004, Scratch VRAM and stall diagnostics.
 - Keep the Reflex 2 Frame Warp runtime available through Get Runtimes; Frame Warp itself remains off by default.
 - Port launcher-only [PR #2598](https://github.com/skuza-oss/vodka/pull/2598): RTX 40/50 native DLSS FG 2× skips MFG-Unlocker without changing saved 3×/4× preference.
+- Resolve `nvngx_latewarp.dll` independently from `nvngx_dlss.dll` so the optional Frame Warp runtime works with split runtime folders.
 - Preserve translator priority via `LARP_THIN_PRIORITY=1` ([#2352](https://github.com/skuza-oss/vodka/pull/2352)); keep Early and Largest First off.
 - Enable v0.7.4 audio worker priority (retained in 0.7.5); retain 8 subrender workers on this 16-thread CPU.

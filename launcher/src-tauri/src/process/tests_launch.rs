@@ -252,6 +252,35 @@ fn balanced_matches_play_manifest_inputs_without_play_side_effects() {
 }
 
 #[test]
+fn latewarp_path_is_independent_from_the_dlss_runtime_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cfg = shader_config(root);
+    let runtime_dlss = root.join("dlss");
+    let game_dlss = cfg.paths.game_dir.join("bin").join("dlss");
+    fs::create_dir_all(&runtime_dlss).unwrap();
+    fs::create_dir_all(&game_dlss).unwrap();
+    fs::write(runtime_dlss.join("nvngx_latewarp.dll"), b"latewarp").unwrap();
+    fs::write(game_dlss.join("nvngx_dlss.dll"), b"dlss").unwrap();
+
+    let child = prepare_command(&cfg, root, Kind::Play).unwrap();
+    assert_eq!(
+        child_env(&child, "LARP_DLSS_PATH"),
+        Some(game_dlss.as_os_str())
+    );
+    assert_eq!(
+        resolve_runtime_dir(root, &cfg.paths.game_dir, "dlss", "nvngx_latewarp.dll").as_deref(),
+        Some(runtime_dlss.as_path())
+    );
+    if std::env::var_os("LARP_LATEWARP_PATH").is_none_or(|path| path.is_empty()) {
+        assert_eq!(
+            child_env(&child, "LARP_LATEWARP_PATH"),
+            Some(runtime_dlss.as_os_str())
+        );
+    }
+}
+
+#[test]
 fn balanced_respects_xess_and_tolerates_missing_play_only_files() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
