@@ -3,6 +3,7 @@ name: Vodka Windows custom validation
 on:
   push:
     branches: [work/vodka-v077-custom]
+    tags: ['pgo-final-*']
   workflow_dispatch:
     inputs:
       tests_only:
@@ -29,7 +30,7 @@ env:
 
 jobs:
   test:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.training_run_id == '' }}
+    if: ${{ !startsWith(github.ref, 'refs/tags/pgo-final-') && (github.event_name != 'workflow_dispatch' || inputs.training_run_id == '') }}
     name: Heap V3.4.1 regression (${{ matrix.mode }})
     runs-on: windows-2022
     timeout-minutes: 60
@@ -95,6 +96,7 @@ jobs:
       RUSTFLAGS: '-C target-cpu=x86-64-v3'
       CARGO_PROFILE_RELEASE_LTO: fat
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
+      PGO_TRAINING_RUN: ${{ inputs.training_run_id || '' }}
     defaults:
       run:
         shell: pwsh
@@ -116,16 +118,24 @@ jobs:
           node-version: '24'
       - name: Install pnpm
         run: npm install --global pnpm@11.21.0
+      - name: Resolve final PGO tag or manual training run
+        run: |
+          $training = $env:PGO_TRAINING_RUN
+          if ($env:GITHUB_REF.StartsWith('refs/tags/pgo-final-')) {
+            if ($env:GITHUB_REF_NAME -cnotmatch '^pgo-final-([0-9]+)$') { throw 'Invalid PGO final tag.' }
+            $training = $Matches[1]
+          }
+          if ($training -and $training -notmatch '^[0-9]+$') { throw 'Invalid training run ID.' }
+          "PGO_TRAINING_RUN=$training" >> $env:GITHUB_ENV
       - name: Install matching LLVM profiling tools
         run: rustup component add llvm-tools-preview
       - name: Verify and merge the private gameplay profile
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.training_run_id != '' }}
+        if: ${{ env.PGO_TRAINING_RUN != '' }}
         run: |
           $profile = & ./scripts/prepare-pgo.ps1 -TrainingRunId $env:PGO_TRAINING_RUN -Commit $env:GITHUB_SHA -OutputDir (Join-Path $env:RUNNER_TEMP 'vodka-pgo')
           "VODKA_PGO_PROFILE=$profile" >> $env:GITHUB_ENV
         env:
           GH_TOKEN: ${{ github.token }}
-          PGO_TRAINING_RUN: ${{ inputs.training_run_id }}
       - name: Build exact commit using upstream Vodka portable packaging
         run: |
           $commit = (git rev-parse HEAD).Trim()
@@ -136,10 +146,8 @@ jobs:
           } else {
             ./scripts/build-release.ps1 -SkipInstaller -PgoMode Generate
           }
-        env:
-          PGO_TRAINING_RUN: ${{ inputs.training_run_id }}
       - name: Launcher JavaScript regression tests
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.training_run_id == '' }}
+        if: ${{ env.PGO_TRAINING_RUN == '' }}
         run: |
           Push-Location launcher
           pnpm test
@@ -162,8 +170,6 @@ jobs:
             & $llvm merge -o (Join-Path $smokeDir 'smoke.profdata') @($raw.FullName)
             if ($LASTEXITCODE -ne 0) { throw 'LLVM cannot parse the smoke profile.' }
           }
-        env:
-          PGO_TRAINING_RUN: ${{ inputs.training_run_id }}
       - name: Stage exact build and checksums
         run: |
           $exe = 'dist/vodka-win64/vodka.exe'
@@ -198,17 +204,15 @@ jobs:
               cpu = 'x86-64-v3'
             } | ConvertTo-Json | Set-Content ci-artifact/PGO-TRAINING.json -Encoding utf8
           }
-        env:
-          PGO_TRAINING_RUN: ${{ inputs.training_run_id }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: vodka-v077-custom-${{ github.event_name == 'workflow_dispatch' && inputs.training_run_id != '' && 'pgo' || 'training' }}-${{ github.sha }}
+          name: vodka-v077-custom-${{ env.PGO_TRAINING_RUN != '' && 'pgo' || 'training' }}-${{ github.sha }}
           path: ci-artifact/
           if-no-files-found: error
           retention-days: 14
 
   tauri:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.training_run_id == '' }}
+    if: ${{ !startsWith(github.ref, 'refs/tags/pgo-final-') && (github.event_name != 'workflow_dispatch' || inputs.training_run_id == '') }}
     name: Launcher Tauri regression
     runs-on: windows-2022
     timeout-minutes: 30
