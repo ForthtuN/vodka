@@ -88,6 +88,16 @@ pub(super) fn give<T>(
         evicted.extend(spare.full.extract_if(.., |c| is_card(c)).map(|c| (c, SCRATCH_CHUNK)));
         let bytes: u64 = evicted.iter().map(|(_, size)| *size).sum();
         spare.bytes -= bytes;
+        // Maintain the upstream cold-trim counters for removed card chunks.
+        for (chunk, size) in &evicted {
+            if (spare.is_card)(chunk) {
+                let bin = usize::from(*size == SCRATCH_CHUNK);
+                spare.card_bytes -= *size;
+                spare.unused[bin] -= 1;
+                spare.min_unused[bin] = spare.min_unused[bin].min(spare.unused[bin]);
+                spare.prev_min[bin] = spare.prev_min[bin].min(spare.unused[bin]);
+            }
+        }
         alive[3].fetch_sub(evicted.len() as u64, Ordering::Relaxed);
         alive[4].fetch_sub(bytes, Ordering::Relaxed);
         alive[1].fetch_sub(evicted.len() as u64, Ordering::Relaxed);
@@ -104,6 +114,7 @@ pub(super) fn give<T>(
         alive[1].fetch_sub(chunks.len() as u64, Ordering::Relaxed);
         alive[2].fetch_sub(chunks.iter().fold(0u64, |sum, c| sum.wrapping_add(c.1)), Ordering::Relaxed);
     }
+    super::SPARE_CARD_BYTES.store(spare.card_bytes, Ordering::Relaxed);
     drop(spare);
     if release_card {
         let (count, bytes) = evicted.iter().chain(chunks.iter()).filter(|(c, _)| is_card(c))
@@ -129,12 +140,17 @@ mod tests {
     use super::*;
     #[test]
     fn pressure_sheds_card_only_preserving_lifo_and_accounting() {
-        let pool = Mutex::new(Spare::new());
+        let pool = Mutex::new(Spare::with_card(|c: &(bool, i32)| c.0));
         let alive = [const { AtomicU64::new(0) }; 8];
         let mut chunks = vec![((true, 1), SCRATCH_FIRST), ((false, 2), SCRATCH_CHUNK)];
         alive[1].store(2, Ordering::Relaxed);
         alive[2].store(SCRATCH_FIRST + SCRATCH_CHUNK, Ordering::Relaxed);
         give(&mut chunks, &pool, &alive, |c| c.0, || false, false);
+        {
+            let p = pool.lock().unwrap();
+            assert_eq!(p.card_bytes, SCRATCH_FIRST);
+            assert_eq!(p.unused, [1, 0]);
+        }
         chunks.extend([((true, 3), SCRATCH_CHUNK), ((false, 4), SCRATCH_CHUNK)]);
         alive[1].fetch_add(2, Ordering::Relaxed);
         alive[2].fetch_add(2*SCRATCH_CHUNK, Ordering::Relaxed);
@@ -143,6 +159,10 @@ mod tests {
         for i in [1,3] { assert_eq!(alive[i].load(Ordering::Relaxed), 2); }
         for i in [2,4] { assert_eq!(alive[i].load(Ordering::Relaxed), 2*SCRATCH_CHUNK); }
         let mut p = pool.lock().unwrap();
+        assert_eq!(p.card_bytes, 0);
+        assert_eq!(p.unused, [0, 0]);
+        assert_eq!(p.min_unused, [0, 0]);
+        assert_eq!(p.prev_min, [0, 0]);
         assert_eq!(p.take(SCRATCH_FIRST), None);
         assert_eq!(p.take(SCRATCH_CHUNK), Some((false,4)));
         assert_eq!(p.take(SCRATCH_CHUNK), Some((false,2)));
