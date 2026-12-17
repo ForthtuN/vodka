@@ -1,0 +1,52 @@
+name: Vodka 0.7.7 PGO comparison (Off)
+on:
+  push:
+    branches: [work/vodka-v077-pgo-diagnosis]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 18ed43dc9b67b97da0b21523648676093f0ef63d
+          persist-credentials: false
+      - run: rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm install --global pnpm@11.21.0
+      - name: Build exact runtime source without PGO
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne '18ed43dc9b67b97da0b21523648676093f0ef63d') { throw 'Incorrect source' }
+          ./scripts/build-release.ps1 -SkipInstaller -PgoMode Off
+      - name: Verify uninstrumented runtime and stage comparator
+        run: |
+          $exe = (Resolve-Path 'dist/vodka-win64/vodka.exe').Path
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          $pe = [BitConverter]::ToInt32($bytes,60)
+          $count = [BitConverter]::ToUInt16($bytes,$pe+6)
+          $section = $pe+24+[BitConverter]::ToUInt16($bytes,$pe+20)
+          for ($i=0; $i -lt $count; $i++) {
+            $name = [Text.Encoding]::ASCII.GetString($bytes,$section+40*$i,8).Trim([char]0)
+            if ($name.StartsWith('.lprf')) { throw 'Unexpected instrumentation section' }
+          }
+          $body = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+          $ids = @([regex]::Matches($body, 'VODKA-BUILD-ID:([0-9a-f]{12}-\d{14});') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+          if ($ids.Count -ne 1 -or -not $ids[0].StartsWith('18ed43dc9b67-')) { throw 'Wrong build identity' }
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          New-Item -ItemType Directory -Path ci-comparison | Out-Null
+          Copy-Item $exe ci-comparison/vodka.exe
+          "$hash  vodka.exe" | Set-Content ci-comparison/SHA256SUMS.txt -Encoding ascii
+          "commit=18ed43dc9b67b97da0b21523648676093f0ef63d`nbuild_id=$($ids[0])`npgo=off" | Set-Content ci-comparison/BUILD.txt -Encoding ascii
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: vodka-v077-custom-pgo-off-18ed43dc9b67
+          path: ci-comparison/
+          if-no-files-found: error
+          retention-days: 14
