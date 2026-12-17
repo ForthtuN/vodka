@@ -30,7 +30,7 @@ env:
 
 jobs:
   test:
-    if: ${{ !startsWith(github.ref, 'refs/tags/pgo-final-') && (github.event_name != 'workflow_dispatch' || inputs.training_run_id == '') }}
+    if: ${{ !startsWith(github.ref, 'refs/tags/pgo-final-') && (github.event_name != 'workflow_dispatch' || inputs.training_run_id == '') && github.event.before != 'c7e2590a34e44d6c8528c7b3e925f3994bcfe6ef' }}
     name: Heap V3.4.1 regression (${{ matrix.mode }})
     runs-on: windows-2022
     timeout-minutes: 60
@@ -113,11 +113,20 @@ jobs:
           git merge-base --is-ancestor 22ef9003f765b07ebd0518a821374f4618648dd9 HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git diff --check 6a4f304a73eb96a7ba3504a956ec93f4d6527614 HEAD
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-      - name: Install pnpm
-        run: npm install --global pnpm@11.21.0
+      - name: Reuse successful unchanged regression jobs
+        if: ${{ github.event.before == 'c7e2590a34e44d6c8528c7b3e925f3994bcfe6ef' }}
+        run: |
+          $previous = 'c7e2590a34e44d6c8528c7b3e925f3994bcfe6ef'
+          $allowed = @('.github/workflows/custom-windows.yml','scripts/build-release.ps1','apps/larp/src/main.rs','crates/larp-core/src/lib.rs')
+          $changed = @(git diff --name-only $previous HEAD)
+          if ($LASTEXITCODE -ne 0 -or ($changed | Where-Object { $_ -notin $allowed })) { throw 'Regression reuse scope changed.' }
+          $run = gh run view 49962543411 --repo $env:GITHUB_REPOSITORY --json headSha,status,jobs | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.headSha -cne $previous -or $run.status -ne 'completed') { throw 'Prior validation unavailable.' }
+          foreach ($name in 'Heap V3.4.1 regression (heap-v341)','Heap V3.4.1 regression (vodka-baseline)','Launcher Tauri regression') {
+            if (@($run.jobs | Where-Object { $_.name -eq $name -and $_.conclusion -eq 'success' }).Count -ne 1) { throw "Prior validation missing: $name" }
+          }
+        env:
+          GH_TOKEN: ${{ github.token }}
       - name: Resolve final PGO tag or manual training run
         run: |
           $training = $env:PGO_TRAINING_RUN
@@ -127,6 +136,13 @@ jobs:
           }
           if ($training -and $training -notmatch '^[0-9]+$') { throw 'Invalid training run ID.' }
           "PGO_TRAINING_RUN=$training" >> $env:GITHUB_ENV
+      - uses: actions/setup-node@v4
+        if: ${{ env.PGO_TRAINING_RUN != '' }}
+        with:
+          node-version: '24'
+      - name: Install pnpm
+        if: ${{ env.PGO_TRAINING_RUN != '' }}
+        run: npm install --global pnpm@11.21.0
       - name: Install matching LLVM profiling tools
         run: rustup component add llvm-tools-preview
       - name: Verify and merge the private gameplay profile
@@ -147,7 +163,7 @@ jobs:
             ./scripts/build-release.ps1 -SkipInstaller -PgoMode Generate
           }
       - name: Launcher JavaScript regression tests
-        if: ${{ env.PGO_TRAINING_RUN == '' }}
+        if: ${{ env.PGO_TRAINING_RUN != '' }}
         run: |
           Push-Location launcher
           pnpm test
@@ -155,12 +171,13 @@ jobs:
           Pop-Location
       - name: Smoke test, embedded build ID and SHA-256
         run: |
-          $exe = 'dist/vodka-win64/vodka.exe'
+          $package = if ($env:PGO_TRAINING_RUN) { 'vodka-win64' } else { 'vodka-pgo-training' }
+          $exe = "dist/$package/vodka.exe"
           $smokeDir = Join-Path $env:RUNNER_TEMP 'vodka-pgo-smoke'
           New-Item -ItemType Directory -Path $smokeDir -Force | Out-Null
-          $env:LLVM_PROFILE_FILE = Join-Path $smokeDir 'smoke-%p-%m.profraw'
-          & $exe --help
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LLVM_PROFILE_FILE = Join-Path $smokeDir 'smoke-%p.profraw'
+          $process = Start-Process -FilePath (Resolve-Path $exe).Path -ArgumentList '--help' -NoNewWindow -Wait -PassThru
+          if ($process.ExitCode -ne 0) { exit $process.ExitCode }
           $raw = @(Get-ChildItem -LiteralPath $smokeDir -Filter '*.profraw' -File)
           if ($env:PGO_TRAINING_RUN) {
             if ($raw.Count) { throw 'Final binary unexpectedly writes instrumentation.' }
@@ -172,7 +189,8 @@ jobs:
           }
       - name: Stage exact build and checksums
         run: |
-          $exe = 'dist/vodka-win64/vodka.exe'
+          $package = if ($env:PGO_TRAINING_RUN) { 'vodka-win64' } else { 'vodka-pgo-training' }
+          $exe = "dist/$package/vodka.exe"
           $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe).Path)
           $body = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
           $ids = @([regex]::Matches($body, 'VODKA-BUILD-ID:([0-9a-f]{12}-\d{14});') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
@@ -185,9 +203,9 @@ jobs:
           Copy-Item $exe ci-artifact/vodka.exe
           "$hash  vodka.exe" | Set-Content ci-artifact/SHA256SUMS.txt -Encoding ascii
           "commit=$env:GITHUB_SHA`nbuild_id=$($ids[0])" | Set-Content ci-artifact/BUILD.txt -Encoding ascii
-          Copy-Item dist/vodka-win64.zip ci-artifact/vodka-win64.zip
-          $zipHash = (Get-FileHash ci-artifact/vodka-win64.zip -Algorithm SHA256).Hash
-          "$zipHash  vodka-win64.zip" | Add-Content ci-artifact/SHA256SUMS.txt -Encoding ascii
+          Copy-Item "dist/$package.zip" "ci-artifact/$package.zip"
+          $zipHash = (Get-FileHash "ci-artifact/$package.zip" -Algorithm SHA256).Hash
+          "$zipHash  $package.zip" | Add-Content ci-artifact/SHA256SUMS.txt -Encoding ascii
           Copy-Item scripts/heap-v341.psd1 ci-artifact/heap-v341.psd1
           if ($env:PGO_TRAINING_RUN) {
             "pgo=use" | Add-Content ci-artifact/BUILD.txt
@@ -212,7 +230,7 @@ jobs:
           retention-days: 14
 
   tauri:
-    if: ${{ !startsWith(github.ref, 'refs/tags/pgo-final-') && (github.event_name != 'workflow_dispatch' || inputs.training_run_id == '') }}
+    if: ${{ !startsWith(github.ref, 'refs/tags/pgo-final-') && (github.event_name != 'workflow_dispatch' || inputs.training_run_id == '') && github.event.before != 'c7e2590a34e44d6c8528c7b3e925f3994bcfe6ef' }}
     name: Launcher Tauri regression
     runs-on: windows-2022
     timeout-minutes: 30

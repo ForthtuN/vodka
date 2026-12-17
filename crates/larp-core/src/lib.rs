@@ -17,12 +17,21 @@ pub fn flush_pgo_profile() {
     #[cfg(vodka_pgo_training)]
     {
         unsafe extern "C" {
+            fn __llvm_profile_set_filename(filename: *const std::ffi::c_char);
             fn __llvm_profile_dump() -> std::ffi::c_int;
         }
         // Only the training executable links the LLVM profile runtime.
         // dump marks the profile written, so a later atexit will not duplicate it.
         static DUMPED: std::sync::Once = std::sync::Once::new();
         DUMPED.call_once(|| {
+            // Some Windows shutdown paths skip runtime initialization/atexit.
+            // Set the explicit destination through LLVM's runtime API (which copies it).
+            if let Some(path) = std::env::var("LLVM_PROFILE_FILE").ok()
+                .and_then(|path| std::ffi::CString::new(path).ok())
+            {
+                // SAFETY: the string is NUL-terminated and LLVM copies the pattern.
+                unsafe { __llvm_profile_set_filename(path.as_ptr()) };
+            }
             // SAFETY: LLVM's profiling runtime owns its process-wide counters.
             let status = unsafe { __llvm_profile_dump() };
             if status != 0 {

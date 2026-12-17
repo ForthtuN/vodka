@@ -50,6 +50,7 @@ $ErrorActionPreference = 'Stop'
 if ($PgoMode -ne 'Off' -and ($SkipBuild -or $WithLinux -or -not $SkipInstaller)) {
     throw 'PGO builds require a fresh portable Windows build (-SkipInstaller).'
 }
+$trainingOnly = $PgoMode -eq 'Generate'
 if ($PgoProfile -and $PgoMode -ne 'Use') { throw 'PgoProfile requires PgoMode Use.' }
 if ($Help) {
     Get-Help $PSCommandPath -Detailed
@@ -254,35 +255,41 @@ if ($SkipBuild) {
     & $dxc -help | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "DXC failed to start at '$dxc'." }
 
-    # pnpm builds the launcher's web UI: check for it (or corepack's) before the long fat-LTO
-    # build rather than failing after it (#128).
-    $pnpm = @(if (Get-Command pnpm -ErrorAction SilentlyContinue) {
-        'pnpm'
-    } elseif (Get-Command corepack -ErrorAction SilentlyContinue) {
-        'corepack', 'pnpm'
-    } else {
-        throw "pnpm not found on PATH, and corepack is unavailable. Install pnpm or run 'corepack enable' before building a release."
-    })
-    $pnpmArgs = @($pnpm | Select-Object -Skip 1)
-    # (judged by the exit code alone, as Invoke-Build does: corepack's pnpm writes a download
-    # notice to stderr on first use)
-    $preference = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        & $pnpm[0] @pnpmArgs --version | Out-Null
-    } finally {
-        $ErrorActionPreference = $preference
-    }
-    if ($LASTEXITCODE -ne 0) { throw "pnpm failed to start ('$($pnpm -join ' ') --version')." }
+    if (-not $trainingOnly) {
+        # pnpm builds the launcher's web UI: check for it (or corepack's) before the long fat-LTO
+        # build rather than failing after it (#128).
+        $pnpm = @(if (Get-Command pnpm -ErrorAction SilentlyContinue) {
+            'pnpm'
+        } elseif (Get-Command corepack -ErrorAction SilentlyContinue) {
+            'corepack', 'pnpm'
+        } else {
+            throw "pnpm not found on PATH, and corepack is unavailable. Install pnpm or run 'corepack enable' before building a release."
+        })
+        $pnpmArgs = @($pnpm | Select-Object -Skip 1)
+        # (judged by the exit code alone, as Invoke-Build does: corepack's pnpm writes a download
+        # notice to stderr on first use)
+        $preference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $pnpm[0] @pnpmArgs --version | Out-Null
+        } finally {
+            $ErrorActionPreference = $preference
+        }
+        if ($LASTEXITCODE -ne 0) { throw "pnpm failed to start ('$($pnpm -join ' ') --version')." }
 
-    # Fail on dependency or UI errors before spending minutes linking the runtime.
-    Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs install --frozen-lockfile }
-    Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs run build }
+        # Fail on dependency or UI errors before spending minutes linking the runtime.
+        Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs install --frozen-lockfile }
+        Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs run build }
+
+    }
 
     # Instrument and optimize the runtime only; the launcher stays unchanged.
     $flags = @('-Ctarget-cpu=x86-64-v3')
     switch ($PgoMode) {
-        Generate { $flags += @('-Cprofile-generate', '--cfg=vodka_pgo_training') }
+        Generate {
+            $profileDir = Join-Path ([IO.Path]::GetTempPath()) "vodka-pgo-default-$buildId"
+            $flags += @("-Cprofile-generate=$profileDir", '--cfg=vodka_pgo_training')
+        }
         Use {
             if (-not $PgoProfile -or -not (Test-Path -LiteralPath $PgoProfile -PathType Leaf)) {
                 throw 'PGO Use requires a merged LLVM profile.'
@@ -303,17 +310,19 @@ if ($SkipBuild) {
         VODKA_BUILD_ID = $buildId
     } { cargo build --release --locked -p larp --target $targetTriple }
 
-    # Embed the web UI built above.
-    Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
-        RUSTFLAGS = $null
-        CARGO_ENCODED_RUSTFLAGS = $null
-        CARGO_TARGET_DIR = $launcherTargetDir
-        VODKA_BUILD_ID = $buildId
-    } { cargo build --release --locked }
+    if (-not $trainingOnly) {
+        # Embed the web UI built above.
+        Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
+            RUSTFLAGS = $null
+            CARGO_ENCODED_RUSTFLAGS = $null
+            CARGO_TARGET_DIR = $launcherTargetDir
+            VODKA_BUILD_ID = $buildId
+        } { cargo build --release --locked }
+    }
 }
 
 Assert-BuildId 'vodka.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
-Assert-BuildId 'vodka-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
+if (-not $trainingOnly) { Assert-BuildId 'vodka-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId }
 
 # build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
 $shaderSource = Join-Path $repo 'shaders\replace'
@@ -380,7 +389,7 @@ foreach ($source in $sources) {
     }
 }
 
-$package = 'vodka-win64'
+$package = if ($trainingOnly) { 'vodka-pgo-training' } else { 'vodka-win64' }
 $zipName = "$package.zip"
 $setupName = 'VODKA-Setup.exe'
 $linuxName = 'vodka-linux-x86_64.tar.gz'
@@ -390,7 +399,8 @@ $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
-$rootFiles = @('vodka.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
+$programs = if ($trainingOnly) { @('vodka.exe') } else { @('vodka.exe', 'vodka-launcher.exe') }
+$rootFiles = @($programs) + @('LICENSE', 'README.md', 'CHANGELOG.md')
 $subfolders = @{
     'linux' = '^((setup|run|common)\.sh|README\.md)$'
     'scripts' = '^get-runtimes\.ps1$'
@@ -410,6 +420,13 @@ $copies = [ordered]@{
     'licenses/D3D12MA-NOTICES.txt' = 'crates\larp-gpu\d3d12ma\NOTICES.txt'
     'licenses/VI-Ultrawide-CREDITS.txt' = 'crates\larp-ultrawide\CREDITS.txt'
 }
+
+if ($trainingOnly) {
+    $copies = [ordered]@{}
+    $subfolders = @{ 'shader-replace' = $subfolders['shader-replace'] }
+    $rootFiles = @($programs)
+}
+$sumsName = if ($trainingOnly) { 'PGO-TRAINING-SHA256SUMS.txt' } else { 'SHA256SUMS.txt' }
 
 # A release folder where someone installed runtimes or copied personal data is in use.
 if (Test-Path -LiteralPath $release) {
@@ -451,7 +468,7 @@ try {
         New-Item -ItemType Directory -Path (Join-Path $payload $folder) | Out-Null
     }
     Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'vodka.exe')
-    Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'vodka-launcher.exe')
+    if (-not $trainingOnly) { Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $payload 'vodka-launcher.exe') }
     foreach ($name in $copies.Keys) {
         Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination (Join-Path $payload $name)
     }
@@ -465,7 +482,7 @@ try {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
-    $entryNames = @('vodka.exe', 'vodka-launcher.exe') + @($copies.Keys) +
+    $entryNames = @($programs) + @($copies.Keys) +
         @($shaderFiles.Keys | ForEach-Object { "shader-replace/$_" })
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
@@ -484,7 +501,7 @@ try {
         foreach ($entry in $archive.Entries) { $entries[$entry.FullName] = $entry }
         $missing = @($entryNames | Where-Object { -not $entries.ContainsKey($_) })
         if ($missing) { throw "The zip is missing: $($missing -join ', ')." }
-        foreach ($name in @('vodka.exe', 'vodka-launcher.exe')) {
+        foreach ($name in @($programs)) {
             $memory = New-Object IO.MemoryStream
             $stream = $entries[$name].Open()
             try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
@@ -537,15 +554,15 @@ try {
         $linuxHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $linuxArchive).Hash.ToLowerInvariant()
         $sumLines.Add("$linuxHash  $linuxName")
     }
-    $sums = Join-Path $stage 'SHA256SUMS.txt'
+    $sums = Join-Path $stage $sumsName
     Set-Content -LiteralPath $sums -Value $sumLines -Encoding ascii
 
     if (Test-Path -LiteralPath $release) { [IO.Directory]::Move($release, $backup) }
     try {
         # A locked old installer must stop a portable-only release before the new
         # folder or zip appears. File.Delete is a no-op when no installer exists.
-        if ($SkipInstaller) { [IO.File]::Delete((Join-Path $dist $setupName)) }
-        if (-not $WithLinux) { [IO.File]::Delete((Join-Path $dist $linuxName)) }
+        if (-not $trainingOnly -and $SkipInstaller) { [IO.File]::Delete((Join-Path $dist $setupName)) }
+        if (-not $trainingOnly -and -not $WithLinux) { [IO.File]::Delete((Join-Path $dist $linuxName)) }
         [IO.Directory]::Move($payload, $release)
     } catch {
         if (Test-Path -LiteralPath $backup) { [IO.Directory]::Move($backup, $release) }
@@ -558,7 +575,7 @@ try {
     if ($WithLinux) {
         Move-Item -LiteralPath $linuxArchive -Destination (Join-Path $dist $linuxName) -Force
     }
-    Move-Item -LiteralPath $sums -Destination (Join-Path $dist 'SHA256SUMS.txt') -Force
+    Move-Item -LiteralPath $sums -Destination (Join-Path $dist $sumsName) -Force
 } finally {
     $preserveBackup = (Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $release)
     if ($preserveBackup) {
@@ -573,4 +590,4 @@ try {
 
 $installerNote = if ($makensis) { ", $(Join-Path $dist $setupName)" } else { '' }
 $linuxNote = if ($WithLinux) { ", $(Join-Path $dist $linuxName)" } else { '' }
-Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote$linuxNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files)."
+Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote$linuxNote and ${sumsName}: v$version, build $buildId ($($shaderFiles.Count) shader files)."
