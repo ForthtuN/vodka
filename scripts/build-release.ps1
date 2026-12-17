@@ -41,10 +41,16 @@ param(
     [string]$LinuxLauncherSha256,
     [string]$BuildId,
     [switch]$AllowDirty,
+    [ValidateSet('Off','Generate','Use')][string]$PgoMode = 'Off',
+    [string]$PgoProfile,
     [switch]$Help
 )
 
 $ErrorActionPreference = 'Stop'
+if ($PgoMode -ne 'Off' -and ($SkipBuild -or $WithLinux -or -not $SkipInstaller)) {
+    throw 'PGO builds require a fresh portable Windows build (-SkipInstaller).'
+}
+if ($PgoProfile -and $PgoMode -ne 'Use') { throw 'PgoProfile requires PgoMode Use.' }
 if ($Help) {
     Get-Help $PSCommandPath -Detailed
     return
@@ -273,11 +279,24 @@ if ($SkipBuild) {
     Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs install --frozen-lockfile }
     Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs run build }
 
-    # vodka.exe: fat LTO and one codegen unit, as the published builds are.
+    # Instrument and optimize the runtime only; the launcher stays unchanged.
+    $flags = @('-Ctarget-cpu=x86-64-v3')
+    switch ($PgoMode) {
+        Generate { $flags += @('-Cprofile-generate', '--cfg=vodka_pgo_training') }
+        Use {
+            if (-not $PgoProfile -or -not (Test-Path -LiteralPath $PgoProfile -PathType Leaf)) {
+                throw 'PGO Use requires a merged LLVM profile.'
+            }
+            $profile = (Resolve-Path -LiteralPath $PgoProfile).ProviderPath
+            if ((Get-Item -LiteralPath $profile).Length -eq 0) { throw 'Empty PGO profile.' }
+            $flags += "-Cprofile-use=$profile"
+        }
+    }
+    Write-Host "Runtime build mode: PGO $PgoMode"
     Invoke-Build $repo @{
         DXC = $dxc
-        RUSTFLAGS = '-C target-cpu=x86-64-v3'
-        CARGO_ENCODED_RUSTFLAGS = $null
+        RUSTFLAGS = $null
+        CARGO_ENCODED_RUSTFLAGS = ($flags -join [char]31)
         CARGO_TARGET_DIR = $TargetDir
         CARGO_PROFILE_RELEASE_LTO = 'fat'
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'

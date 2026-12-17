@@ -13,3 +13,4 @@
 - Keep translator priority at Demand (default) so background work yields to title threads; keep Early and Largest First off for the tested FIFO baseline.
 - Enable v0.7.4 audio worker priority (retained in 0.7.5); retain 8 subrender workers on this 16-thread CPU.
 - [Vodka v0.7.7](https://github.com/skuza-oss/vodka/releases/tag/v0.7.7): integrate copy-slab reservations, scratch trim accounting and FG fence safety.
+- [Rust PGO](https://doc.rust-lang.org/rustc/profile-guided-optimization.html): instrumented training, exact-source profile validation, optimized runtime packaging.

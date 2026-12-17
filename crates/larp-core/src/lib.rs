@@ -11,6 +11,29 @@ pub mod pad;
 pub mod policy;
 pub mod switch;
 
+/// Write LLVM instrumentation before the title bypasses CRT atexit.
+#[inline]
+pub fn flush_pgo_profile() {
+    #[cfg(vodka_pgo_training)]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_dump() -> std::ffi::c_int;
+        }
+        // Only the training executable links the LLVM profile runtime.
+        // dump marks the profile written, so a later atexit will not duplicate it.
+        static DUMPED: std::sync::Once = std::sync::Once::new();
+        DUMPED.call_once(|| {
+            // SAFETY: LLVM's profiling runtime owns its process-wide counters.
+            let status = unsafe { __llvm_profile_dump() };
+            if status != 0 {
+                tracing::warn!(status, "PGO training: profile write failed");
+            } else {
+                tracing::info!("PGO training: profile written");
+            }
+        });
+    }
+}
+
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
 
